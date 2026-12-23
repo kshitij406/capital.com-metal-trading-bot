@@ -71,8 +71,11 @@ def fetch_capital(epic, resolution, start, end, api=None, pause=REQUEST_PAUSE_SE
     keeps a safety margin under that cap.
     """
     if api is None:
-        from capital_api import CapitalAPI
-        api = CapitalAPI()
+        import sys
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        sys.path.append(root)
+        from capital_api import CapitalAPI, load_env
+        api = CapitalAPI(load_env(os.path.join(root, ".env")))
         api.login()
 
     step = timedelta(minutes=RESOLUTION_MINUTES[resolution] * 900)

@@ -8,3 +8,5 @@ stats.json
 .data_cache/
 *.parquet
 .DS_Store
+bot_state.db*
+bot.log*

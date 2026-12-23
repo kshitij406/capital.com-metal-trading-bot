@@ -1,131 +1,107 @@
-import pandas as pd
-import pandas_ta as ta
+"""Breakout and momentum setups on closed 5-minute candles, scored on strength and on reaching the target in time."""
+import math
+from datetime import datetime, timedelta, timezone
 
 import config
 
+BREAKOUT_BARS = 36   # 3 hours
+MOMENTUM_BARS = 12   # 1 hour
+ATR_BARS = 14
+MIN_CANDLES = BREAKOUT_BARS + 1
+SIGN = {"LONG": 1, "SHORT": -1}
 
-def candles_to_dataframe(candles):
-    prices = candles["prices"]
-    rows = []
+
+def closed_candles(prices, now, length=config.BAR):
+    """Mid-price candles, oldest first, without the one still forming."""
+    out = []
     for p in prices:
-        rows.append({
-            "time": p["snapshotTimeUTC"],
-            "open": (p["openPrice"]["bid"] + p["openPrice"]["ask"]) / 2,
-            "high": (p["highPrice"]["bid"] + p["highPrice"]["ask"]) / 2,
-            "low": (p["lowPrice"]["bid"] + p["lowPrice"]["ask"]) / 2,
-            "close": (p["closePrice"]["bid"] + p["closePrice"]["ask"]) / 2,
-            "volume": p["lastTradedVolume"],
-        })
-    df = pd.DataFrame(rows)
-    df["time"] = pd.to_datetime(df["time"])
-    return df
+        start = datetime.fromisoformat(p["snapshotTimeUTC"]).replace(tzinfo=timezone.utc)
+        if start + length <= now:
+            o, h, l, c = ((p[k]["bid"] + p[k]["ask"]) / 2 for k in ("openPrice", "highPrice", "lowPrice", "closePrice"))
+            out.append({"t": start, "o": o, "h": h, "l": l, "c": c})
+    return sorted(out, key=lambda c: c["t"])
 
 
-def add_indicators(df):
-    df["ema_fast"] = ta.ema(df["close"], length=config.EMA_FAST)
-    df["ema_slow"] = ta.ema(df["close"], length=config.EMA_SLOW)
-    df["rsi"] = ta.rsi(df["close"], length=config.RSI_PERIOD)
-    df["atr"] = ta.atr(df["high"], df["low"], df["close"], length=config.ATR_PERIOD)
-    return df
+def atr(candles):
+    ranges = [max(b["h"], a["c"]) - min(b["l"], a["c"]) for a, b in zip(candles[-ATR_BARS - 1:], candles[-ATR_BARS:])]
+    return sum(ranges) / len(ranges)
 
 
-def add_volatility_regime(df, fast=None, slow=None):
-    """ATR(fast)/ATR(slow), shifted so the value is complete before the bar it gates.
+def detect(candles):
+    """Every setup on the last closed candle. chart_stop is a distance from the close."""
+    if len(candles) < MIN_CANDLES:
+        return []
+    last, unit, found = candles[-1], atr(candles), []
+    if unit <= 0:
+        return []
 
-    Mirrors features.add_volatility_regime, which is what the backtest measured. The
-    shift matters as much live as it does historically: without it the bot would
-    gate on a ratio that includes the still-forming bar.
-    """
-    fast = fast or config.VOL_REGIME_FAST
-    slow = slow or config.VOL_REGIME_SLOW
+    before = candles[-BREAKOUT_BARS - 1:-1]
+    for side, level in (("LONG", max(c["h"] for c in before)), ("SHORT", min(c["l"] for c in before))):
+        beyond = (last["c"] - level) * SIGN[side]
+        if beyond > 0:
+            found.append({
+                "kind": "breakout", "side": side, "level": level, "atr": unit,
+                "strength": 0.5 * min(1, beyond / unit) + 0.5 * min(1, (last["h"] - last["l"]) / (2 * unit)),
+                "chart_stop": max(1.5 * unit, beyond + 0.5 * unit)})
 
-    atr_fast = df["atr"].rolling(fast, min_periods=fast // 2).mean()
-    atr_slow = df["atr"].rolling(slow, min_periods=slow // 2).mean()
-    df["vol_regime"] = (atr_fast / atr_slow).shift(1)
-    # Same series as atr_slow, just shifted - reuse rather than recompute so the two
-    # can never drift apart if the window/min_periods is tuned on only one of them.
-    df["baseline_atr"] = atr_slow.shift(1)
-    return df
-
-
-def generate_signal(df):
-    """The original EMA-cross + RSI rule. Unchanged.
-
-    Kept as the exact function the backtest replays, so live and simulated decisions
-    cannot drift apart.
-    """
-    if len(df) < 2:
-        return None
-
-    prev, last = df.iloc[-2], df.iloc[-1]
-
-    crossed_up = prev["ema_fast"] <= prev["ema_slow"] and last["ema_fast"] > last["ema_slow"]
-    crossed_down = prev["ema_fast"] >= prev["ema_slow"] and last["ema_fast"] < last["ema_slow"]
-
-    if crossed_up and config.RSI_LONG_MIN <= last["rsi"] <= config.RSI_LONG_MAX:
-        return "BUY"
-    if crossed_down and config.RSI_SHORT_MIN <= last["rsi"] <= config.RSI_SHORT_MAX:
-        return "SELL"
-    return None
+    window = candles[-MOMENTUM_BARS - 1:]
+    net = window[-1]["c"] - window[0]["c"]
+    path = sum(abs(b["c"] - a["c"]) for a, b in zip(window, window[1:]))
+    efficiency = abs(net) / path if path else 0
+    push = abs(net) / (unit * math.sqrt(MOMENTUM_BARS))
+    if efficiency >= 0.4 and push >= 0.6:  # a push of 0.6 is about one standard deviation
+        side = "LONG" if net > 0 else "SHORT"
+        swing = last["c"] - min(c["l"] for c in window) if net > 0 else max(c["h"] for c in window) - last["c"]
+        found.append({
+            "kind": "momentum", "side": side, "level": None, "atr": unit,
+            "strength": 0.5 * min(1, push / 1.5) + 0.5 * efficiency,
+            "chart_stop": max(1.5 * unit, swing)})
+    return found
 
 
-def generate_vol_regime_signal(df, now=None):
-    """The forward-test rule: the base signal, gated on macro hours and volatility.
+def expected_variance(hourly, recent, now, deadline):
+    """Variance of the log return from now to deadline: the usual level for those hours of the day,
+    scaled by how lively the last hours have been against their own usual level."""
+    by_hour = {}
+    for c in hourly:
+        by_hour.setdefault(c["t"].hour, []).append(math.log(c["c"] / c["o"]) ** 2)
+    if not by_hour:
+        return 0.0
+    usual = {h: sum(v) / len(v) for h, v in by_hour.items()}
 
-    Returns (signal, context) where context records every gate's input and outcome.
-    The context is logged whether or not a trade results, because the point of a
-    forward test is to verify that live decisions match backtested ones - and a
-    decision to SKIP is as much a decision as a decision to trade.
-    """
-    ctx = {"gate": None, "vol_regime": None, "hour_utc": None, "base_signal": None}
+    def usual_between(start, end):
+        total, t = 0.0, start
+        while t < end:
+            step = min(end, t.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1))
+            total += usual.get(t.hour, 0.0) * (step - t).total_seconds() / 3600
+            t = step
+        return total
 
-    if len(df) < 2:
-        ctx["gate"] = "insufficient_data"
-        return None, ctx
-
-    last = df.iloc[-1]
-    ts = now or last.get("time")
-    hour = getattr(ts, "hour", None)
-    ctx["hour_utc"] = hour
-
-    regime = last.get("vol_regime")
-    ctx["vol_regime"] = None if regime is None or pd.isna(regime) else round(float(regime), 4)
-
-    sig = generate_signal(df)
-    ctx["base_signal"] = sig or "NONE"
-
-    if sig is None:
-        ctx["gate"] = "no_base_signal"
-        return None, ctx
-
-    if hour is not None and hour not in config.MACRO_HOURS_UTC:
-        ctx["gate"] = "outside_macro_hours"
-        return None, ctx
-
-    if ctx["vol_regime"] is None:
-        # Not enough history to know the regime. Refuse rather than assume: assuming
-        # 1.0 would let the bot trade during exactly the warm-up period the backtest
-        # never traded.
-        ctx["gate"] = "vol_regime_unavailable"
-        return None, ctx
-
-    if ctx["vol_regime"] < config.VOL_REGIME_MIN:
-        ctx["gate"] = "vol_regime_too_low"
-        return None, ctx
-
-    ctx["gate"] = "passed"
-    return sig, ctx
+    bars = recent[-BREAKOUT_BARS:]
+    actual = sum(math.log(c["c"] / c["o"]) ** 2 for c in bars)
+    normal = sum(usual.get(c["t"].hour, 0.0) for c in bars) * config.BAR.total_seconds() / 3600
+    lively = min(2.0, max(0.5, actual / normal)) if normal else 1.0
+    return lively * usual_between(now, deadline)
 
 
-if __name__ == "__main__":
-    from capital_api import CapitalAPI
+def exit_odds(target, stop, variance):
+    """(target, stop, time limit) probabilities for a driftless random walk between two barriers.
+    target and stop are fractions of price. No edge is assumed, so this compares setups; it does not forecast."""
+    if variance <= 0:
+        return 0.0, 0.0, 1.0
+    width = target + stop
 
-    api = CapitalAPI()
-    api.login()
-    candles = api.get_candles(config.EPICS[0])
-    df = candles_to_dataframe(candles)
-    df = add_indicators(df)
-    if config.STRATEGY == "vol_regime":
-        df = add_volatility_regime(df)
-    print(df[["time", "open", "high", "low", "close", "ema_fast", "ema_slow", "rsi", "atr"]].tail(3))
-    print("Signal:", generate_signal(df))
+    def hits(start):
+        x = start / width
+        tail = sum(2 / (n * math.pi) * (-1) ** n * math.sin(n * math.pi * x)
+                   * math.exp(-(n * math.pi) ** 2 * variance / (2 * width ** 2)) for n in range(1, 400))
+        return min(1.0, max(0.0, x + tail))
+
+    p_target, p_stop = hits(stop), hits(target)
+    return p_target, p_stop, max(0.0, 1 - p_target - p_stop)
+
+
+def score(strength, target, variance):
+    """0-100: half setup strength, half how much of the target distance a typical move covers in the time left."""
+    reach = min(1.0, math.sqrt(variance) / target)
+    return round(50 * strength + 50 * reach, 1), reach
