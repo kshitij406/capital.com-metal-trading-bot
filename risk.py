@@ -41,6 +41,11 @@ def distances(exposure, fee=config.CONVERSION_FEE):
     return config.STOP / exposure / (1 + fee), config.TARGET / exposure / (1 - fee)
 
 
+def rule_target(margin_pct):
+    """The price move the entry rule measures volatility against, as a fraction of price. The same in every mode."""
+    return config.RULE_TARGET / full_exposure(margin_pct) / (1 - config.CONVERSION_FEE)
+
+
 def plan(inst, side, pot, gbpusd):
     """Near-full size, with the stop and target prices worth STOP and TARGET of the pot after costs."""
     rate = quote_per_gbp(inst.currency, gbpusd)
@@ -77,7 +82,7 @@ def new_money():
 def book(m, pnl):
     """The money after a trade, with any banking done."""
     m = {**m, "pot": max(0.0, m["pot"] + pnl)}
-    while m["pot"] >= m["mark"] + config.BANK_STEP - 1e-9:
+    while config.BANK_STEP and m["pot"] >= m["mark"] + config.BANK_STEP - 1e-9:
         m["mark"] += config.BANK_STEP
         m["pot"] -= config.BANK_AMOUNT
         m["reserve"] += config.BANK_AMOUNT

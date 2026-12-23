@@ -1,4 +1,4 @@
-"""Backtest of the scalping rules on Capital's own 1-minute bid and ask candles: python backtest.py
+"""Backtest of the scalp mode on Capital's own 1-minute bid and ask candles: python backtest.py
 
 Rules are tuned on the oldest 70% and tested once on the newest 30%. Entries fill at the next candle's open, on the
 real bid or offer. Sizes are rounded to Capital's steps for the
@@ -20,7 +20,6 @@ import risk
 import strategy
 from strategy import AC, AH, AL, AO, BC, BH, BL, BO, T
 
-HOLD = int(config.MAX_HOLD.total_seconds())
 GRID = [(kind, dict(bars=n, push=p, reach=r)) for kind, bars, pushes in
         (("breakout", (15, 30, 60), (0.0, 0.5, 1.5)), ("momentum", (5, 10, 20), (1.5, 2.0, 2.5)))
         for n, p, r in product(bars, pushes, (0.5, 1.0, 1.5))]
@@ -48,16 +47,16 @@ def rounded_exposure(price, inst, gbpusd):
 
 def outcomes(c, exposure):
     """P&L (share of the pot), exit time and result for entering at every candle's open, long and short."""
-    t = c[:, T]
+    t, hold = c[:, T], int(config.MAX_HOLD.total_seconds())
     stop_f, target_f = risk.distances(exposure)
-    deadline = np.minimum(t + HOLD, cutoffs(t))
+    deadline = np.minimum(t + hold, cutoffs(t))
     out = {}
     for sign, (eo, o, h, l, cl) in ((1, (AO, BO, BH, BL, BC)), (-1, (BO, AO, AH, AL, AC))):
         entry = c[:, eo]
         stop, target = entry * (1 - sign * stop_f), entry * (1 + sign * target_f)
         price, when, result = entry.copy(), t.copy(), np.zeros(len(c), int)  # result: 0 time, 1 target, 2 stop
         live = deadline > t
-        for step in range(HOLD // 60):
+        for step in range(hold // 60):
             i = np.flatnonzero(live[:len(c) - step]) if step else np.flatnonzero(live)
             j = i + step
             inside = t[j] < deadline[i]
@@ -81,7 +80,7 @@ class Market:
 
     def __init__(self, inst, gbpusd):
         c = self.c = history.load(inst.epic)
-        self.epic, self.target = inst.epic, risk.distances(risk.full_exposure(inst.margin_pct))[1]
+        self.epic, self.target = inst.epic, risk.rule_target(inst.margin_pct)
         exposure = rounded_exposure(c[:, AO], inst, gbpusd)
         self.f, self.out, self.width = strategy.features(c), outcomes(c, exposure), risk.distances(exposure)[1] * c[:, AO]
         t = c[:, T]
@@ -176,6 +175,7 @@ CACHE = {}  # the test entries, computed once per worker
 
 def _start(instruments, gbpusd):
     global MARKETS
+    config.use("scalp")
     MARKETS = [Market(i, gbpusd) for i in instruments]
 
 
@@ -202,6 +202,7 @@ def _random(job):
 def main():
     from capital_api import CapitalAPI
     from market import Instrument
+    config.use("scalp")
     api = CapitalAPI()
     instruments = {e: Instrument.from_api(api.get_market(e)) for e in config.EPICS}
     gbpusd = instruments["GBPUSD"].mid

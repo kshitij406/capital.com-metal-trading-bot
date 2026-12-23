@@ -1,0 +1,27 @@
+python rounds.py, 23 Dec 2026
+18 Dec 2024 to 22 Dec 2026: 525 start dates per run, 60 random runs, stop 10%, target 20%, 6 hours, 5 trades a day
+
+ROUNDS             doubled   bust  open | days: median   win  bust | trades: median | finished without reusing history
+momentum rule        10.5%  89.5%  0.0% |          434    18   463 |            445 |             65%, 14% doubled
+random entries       24.3%  75.7%  0.0% |          177    28   219 |            299 |             81%, 29% doubled
+random, no costs     49.3%  50.5%  0.2% |          148    39   274 |            263 |             80%, 57% doubled
+
+Doubling rate per random run: middle 90% from 11% to 46%; the rule beats 2% of them
+
+ONE PASS over the full history with a constant £20 pot
+                  trades /weekday win rate  a trade  std err  hold   target / stop / time
+momentum rule       1028     1.96    37.4%  -0.973%   0.362%  156m    17% /  53% /  30%
+random entries      1549     2.95    43.5%  -0.361%   0.234%  238m     8% /  31% /  60%
+random, no costs    1538     2.93    46.0%  +0.049%   0.237%  241m     9% /  30% /  61%
+
+The momentum rule by instrument, in the same pass
+GOLD                 301     0.57    40.5%  -0.461%   0.675%  172m    18% /  52% /  31%
+SILVER               339     0.65    32.7%  -1.848%   0.630%  152m    17% /  59% /  24%
+US100                301     0.57    39.2%  -0.393%   0.683%  139m    19% /  51% /  30%
+US500                 42     0.08    33.3%  -1.898%   1.501%  160m    12% /  45% /  43%
+EURUSD                29     0.06    51.7%  +1.490%   2.136%  166m    21% /  38% /  41%
+GBPUSD                16     0.03    25.0%  -4.977%   1.452%  254m     0% /  50% /  50%
+
+The momentum rule by half
+first year           364     0.69    40.9%  -0.426%   0.605%  160m    17% /  50% /  33%
+second year          664     1.26    35.4%  -1.272%   0.451%  154m    17% /  55% /  28%

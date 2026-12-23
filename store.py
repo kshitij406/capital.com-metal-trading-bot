@@ -8,7 +8,7 @@ import risk
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS rounds (
-    id INTEGER PRIMARY KEY, started TEXT NOT NULL, counted INTEGER NOT NULL,
+    id INTEGER PRIMARY KEY, started TEXT NOT NULL, counted INTEGER NOT NULL, mode TEXT NOT NULL,
     pot REAL NOT NULL, reserve REAL NOT NULL, mark REAL NOT NULL, refilled INTEGER NOT NULL, ended TEXT, result TEXT);
 CREATE TABLE IF NOT EXISTS setups (
     id INTEGER PRIMARY KEY, ts TEXT NOT NULL, round_id INTEGER, epic TEXT NOT NULL, kind TEXT, side TEXT,
@@ -61,7 +61,7 @@ class Store:
     def current_round(self, now):
         row = self._row("SELECT * FROM rounds WHERE ended IS NULL ORDER BY id DESC LIMIT 1")
         if row is None:
-            self._insert("rounds", {"started": now.isoformat(), "counted": int(now >= config.COUNT_FROM),
+            self._insert("rounds", {"started": now.isoformat(), "counted": int(now >= config.COUNT_FROM), "mode": config.MODE,
                                     **risk.new_money()})
             return self.current_round(now)
         return row

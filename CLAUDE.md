@@ -1,4 +1,4 @@
-# Capital.com scalping bot
+# Capital.com leveraged bot
 
 Demo only until the owner asks for live mode. Start: `python bot.py`. Tests: `python -m unittest test_bot`.
 
@@ -10,9 +10,10 @@ Demo only until the owner asks for live mode. Start: `python bot.py`. Tests: `py
 - news.py: major news filter. ai.py: the `claude -p` call and strict validation
 - store.py: SQLite state. bot.py: the engine, reconciliation, main loop
 - discord_bot.py: webhook messages and server-locked commands
-- history.py: downloads 1-minute candles. backtest.py: tunes on the oldest 70%, tests on the newest 30%
+- history.py: downloads 1-minute candles. backtest.py: the scalp backtest. rounds.py: full rounds of the default mode
 
-The newest 30% has been looked at. Retuning and testing on it again would no longer be an honest test.
+config.MODE is "intraday" by default. "scalp" is an option and stays off unless the owner asks.
+The whole two-year history has now been looked at. Do not tune on it: a new rule needs new data for an honest test.
 
 ## Rules
 - Never add a live URL or an order retry. An unclear order is resolved from positions and activity.

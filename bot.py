@@ -1,4 +1,4 @@
-"""Scalping CFD bot for a Capital.com DEMO account.
+"""Leveraged CFD bot for a Capital.com DEMO account.
 
     python bot.py             run
     python bot.py --dry-run   one cycle on real demo data, with the real AI call, without placing an order
@@ -44,6 +44,10 @@ def is_valid_price(candidate, reference):
 def utc(text):
     """Capital sends UTC times without an offset."""
     return datetime.fromisoformat(text).replace(tzinfo=timezone.utc).isoformat()
+
+
+def money_text(m):
+    return f"pot £{m['pot']:.2f}" + (f", reserve £{m['reserve']:.2f}" if config.START_RESERVE else "")
 
 
 def opened_deal_id(confirmation):
@@ -138,11 +142,13 @@ class Bot:
         rnd = self.store.current_round(now)
         if not rnd["counted"] and now >= config.COUNT_FROM:
             result = "PRACTICE"
+        elif rnd["mode"] != config.MODE:
+            result = "MODE CHANGED"
         else:
             result, money = risk.verdict(rnd, self.tradable)
             if money["refilled"] != rnd["refilled"]:
                 self.store.set_money(rnd["id"], money)
-                self.notify(f"♻️ Pot refilled once from the reserve: pot £{money['pot']:.2f}, reserve £{money['reserve']:.2f}")
+                self.notify(f"♻️ Pot refilled once from the reserve: {money_text(money)}")
         if not result:
             return
         rnd = self.store.current_round(now)
@@ -150,7 +156,7 @@ class Bot:
         label = "" if rnd["counted"] else " (practice, not counted)"
         self.notify(f"🏁 Round {rnd['id']} ended: **{result}** with £{rnd['pot'] + rnd['reserve']:.2f}{label}\n"
                     f"Counted so far: {self.store.results() or 'none'} | Exits: {self.store.exits() or 'none'}\n"
-                    f"New round: £{config.START_POT:.0f} pot, £{config.START_RESERVE:.0f} reserve")
+                    f"New round: {money_text(risk.new_money())}")
         self.store.current_round(now)
 
     def tradable(self, pot):
@@ -177,7 +183,7 @@ class Bot:
         for epic, candles in self.load(now).items():
             inst = self.instruments[epic]
             news, flat_by = self.news.check(epic, now)
-            deadline = inst.deadline(now, flat_by)
+            deadline = inst.deadline(now, flat_by if config.NEWS_EXIT else None)
             if inst.status != "TRADEABLE" or deadline is None:
                 quiet.append(f"{epic} closed")
                 continue
@@ -188,7 +194,7 @@ class Bot:
             blocked = (f"news: {news}" if news else
                        "too little time before the forced exit" if deadline - now < config.MIN_TIME_LEFT else
                        "cooldown after a loss" if lost and now - lost < config.LOSS_COOLDOWN else None)
-            for s in strategy.detect(candles, risk.distances(risk.full_exposure(inst.margin_pct))[1]):
+            for s in strategy.detect(candles, risk.rule_target(inst.margin_pct)):
                 row = {"ts": now.isoformat(), "round_id": rnd["id"], "epic": epic, "kind": s["kind"], "side": s["side"],
                        "score": s["score"], "spread": inst.spread, "deadline": deadline.isoformat()}
                 try:
@@ -278,13 +284,13 @@ class Bot:
         """Fresh plan at the current price, or Skip when the setup no longer stands."""
         inst, now = self.refresh(s["epic"]), self.api.now()
         news, flat_by = self.news.check(s["epic"], now)
-        deadline = inst.deadline(now, flat_by)
+        deadline = inst.deadline(now, flat_by if config.NEWS_EXIT else None)
         if now.timestamp() >= s["expires"]:
             raise risk.Skip("expired: a newer candle has closed")
         if inst.status != "TRADEABLE" or news or not deadline or deadline - now < config.MIN_TIME_LEFT:
             raise risk.Skip("expired: market closing or news")
         plan = risk.plan(inst, s["side"], pot, self.gbpusd())
-        if abs(inst.mid - s["ref"]) > 0.2 * plan["target_distance"]:
+        if abs(inst.mid - s["ref"]) > 0.2 * risk.rule_target(inst.margin_pct) * inst.mid:
             raise risk.Skip("expired: price moved away")
         return plan, deadline
 
@@ -464,7 +470,7 @@ class Bot:
         if broker is not None and abs(pnl - broker) > max(RECONCILIATION_TOLERANCE, abs(pnl) * 0.03):
             self.notify(f"⚠️ P&L mismatch on {trade['epic']}: bot £{pnl:.2f}, Capital £{broker:.2f}")
         self.notify(f"{'🟢' if pnl >= 0 else '🔴'} **CLOSED {trade['side']} {trade['epic']} [{reason}]** at {price:g}\n"
-                    f"P&L £{pnl:+.2f} after costs | Pot £{rnd['pot']:.2f}, reserve £{rnd['reserve']:.2f}\n"
+                    f"P&L £{pnl:+.2f} after costs | {money_text(rnd)}\n"
                     f"All exits: {self.store.exits()}")
 
     # ---- start-up
@@ -504,9 +510,9 @@ class Bot:
 def status_text(store):
     rnd = store._row("SELECT * FROM rounds WHERE ended IS NULL ORDER BY id DESC LIMIT 1")
     trade = store.active_trade()
-    lines = ["⏸️ Paused" if store.flag("paused") else "▶️ Running (demo)"]
+    lines = ["⏸️ Paused" if store.flag("paused") else f"▶️ Running (demo, {config.MODE})"]
     if rnd:
-        lines.append(f"Round {rnd['id']}: pot £{rnd['pot']:.2f} + reserve £{rnd['reserve']:.2f} of £{config.GOAL:.0f}"
+        lines.append(f"Round {rnd['id']}: {money_text(rnd)}, goal £{config.GOAL:.0f}"
                      f"{'' if rnd['counted'] else ' (practice, not counted)'}")
     lines.append(f"{trade['status']}: {trade['side']} {trade['epic']} size {trade['size']:g} at {trade['entry']:g}, "
                  f"stop {trade['stop']:g}, target {trade['target']:g}, closes by {when(trade['deadline']):%H:%M} UTC"

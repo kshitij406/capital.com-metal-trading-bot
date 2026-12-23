@@ -19,6 +19,7 @@ import config
 import discord_bot
 import news
 import risk
+import rounds
 import strategy
 from bot import Bot
 from market import Instrument
@@ -36,6 +37,14 @@ RATE = (1.27354 + 1.27367) / 2
 # fixed here so that retuning config.RULES does not change what the tests exercise
 RULES = {"breakout": {"bars": 30, "push": 0.5, "reach": 0.5}, "momentum": {"bars": 10, "push": 9.0, "reach": 0.5}}
 QUIET = {"events": [], "check": lambda epic, now: (None, None), "refresh": lambda now: None, "available": lambda now: True}
+
+
+def setUpModule():
+    config.use("scalp")  # the classes up to IntradayMode cover the optional mode and everything both modes share
+
+
+def tearDownModule():
+    config.use("intraday")
 
 
 def market(epic, hours=FX_HOURS, bid=None, offer=None):
@@ -764,6 +773,174 @@ class AI(BotCase):
         self.bot.tick()
         self.assertEqual(self.api.orders, [])
         self.assertEqual(self.row("setups")["status"], "AI failed")
+
+
+class IntradayMode(BotCase):
+    """The default mode."""
+
+    def setUp(self):
+        config.use("intraday")
+        self.addCleanup(config.use, "scalp")
+        super().setUp()
+
+    def test_it_is_the_default(self):
+        code = "import config; print(config.MODE, config.START_POT, config.START_RESERVE, config.MAX_TRADES_PER_DAY)"
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(__file__)))
+        self.assertEqual(out.stdout.split(), ["intraday", "20.0", "0.0", "5"])
+
+    def test_stop_10_and_target_20_percent_after_costs(self):
+        for epic in SPECS:  # silver too: its spread is small against this wider target
+            for side, sign in strategy.SIGN.items():
+                for pot in (12.0, 20.0, 34.0):
+                    p = risk.plan(inst(epic), side, pot, RATE)
+                    loss, win = (risk.net_gbp((p[k] - p["entry"]) * sign * p["size"], RATE) / pot for k in ("stop", "target"))
+                    self.assertAlmostEqual(loss, -0.10, delta=0.002, msg=(epic, side, pot))
+                    self.assertAlmostEqual(win, 0.20, delta=0.002, msg=(epic, side, pot))
+
+    def test_entry_signals_are_the_same_in_both_modes(self):
+        c, seen = walk(), []
+        for mode in ("scalp", "intraday"):
+            config.use(mode)
+            seen.append(strategy.signals(strategy.features(c), "momentum", {"bars": 20, "push": 1.0, "reach": 1.0}, risk.rule_target(5))[0])
+        config.use("intraday")
+        self.assertTrue(np.count_nonzero(seen[0]))
+        np.testing.assert_array_equal(*seen)
+
+    def test_four_targets_win_with_no_banking(self):
+        for n in range(4):
+            self.assertEqual(self.bot.store.results(), {})
+            trade = self.open_trade()
+            self.api.broker_close(trade["target"], "TP")
+            self.api.clock += config.BAR
+            self.bot.tick()
+            if n == 0:
+                self.assertAlmostEqual(self.money()[0], 24, delta=0.05)
+                self.assertEqual(self.money()[1], 0)
+            self.api.clock += config.BAR
+        self.assertEqual(self.bot.store.results(), {"WIN": 1})
+        self.assertEqual(self.money(), (20.0, 0.0))
+
+    def test_bust_without_a_refill(self):
+        self.set_money(pot=1.30)
+        self.bot.check_round(self.api.now())
+        self.assertEqual(self.bot.store.results(), {})
+        self.set_money(pot=1.10)
+        self.bot.check_round(self.api.now())
+        self.assertEqual(self.bot.store.results(), {"BUST": 1})
+
+    def test_six_hours_five_a_day_and_news(self):
+        self.assertEqual(self.open_trade()["deadline"], (T0 + timedelta(hours=6)).isoformat())
+        calendar = news.News(self.messages.append)
+        calendar.events = [(T0 + timedelta(minutes=30), "USD", "CPI")]
+        calendar.read_at = calendar.tried_at = T0
+        self.api.broker_close(3586.0)
+        self.api.clock += config.BAR
+        self.bot = self.start(news=calendar)
+        self.bot.tick()
+        self.api.clock += config.BAR
+        for n in range(4):
+            deadline = self.open_trade()["deadline"]
+            self.assertGreater(deadline, (T0 + timedelta(hours=6)).isoformat())  # news ahead does not cut the trade short
+            self.api.broker_close(3586.0)
+            self.api.clock += config.BAR
+            self.bot.tick()
+            self.api.clock += config.BAR
+        self.api.breakout = ("GOLD",)
+        self.bot.tick()
+        self.assertEqual(self.row("setups")["status"], "not sent: daily limit")
+        self.api.clock = T0 + timedelta(minutes=26)
+        self.bot.tick()
+        self.assertEqual(self.row("setups")["status"], "skipped: news: USD CPI")
+
+    def test_position_is_closed_before_the_overnight_fee(self):
+        self.api.clock = datetime(2026, 12, 29, 20, 0, 10, tzinfo=UTC)
+        self.open_trade()
+        self.api.clock = datetime(2026, 12, 29, 21, 44, 30, tzinfo=UTC)
+        self.bot.tick()
+        self.assertEqual(self.api.positions[0]["position"]["dealId"], "pos-1")
+        self.api.clock = datetime(2026, 12, 29, 21, 44, 50, tzinfo=UTC)  # 15 minutes before the 21:59:50 close
+        self.bot.tick()
+        self.assertEqual((self.api.positions, self.row("trades")["exit_reason"]), ([], "TIME"))
+
+    def test_changing_the_mode_starts_a_new_round(self):
+        config.use("scalp")
+        self.assertEqual(self.bot.store.current_round(T0)["mode"], "scalp")
+        config.use("intraday")
+        self.bot.check_round(T0)
+        self.assertEqual(self.money(), (20.0, 0.0))
+        self.assertEqual(self.bot.store.current_round(T0)["mode"], "intraday")
+
+    def test_ai_is_told_the_mode(self):
+        text = ai.system_prompt()
+        for part in ("about 10% of the pot", "about 20%", "360 minutes"):
+            self.assertIn(part, text)
+
+
+class RoundSimulator(unittest.TestCase):
+    """rounds.py against the bot's own sizing and exit code."""
+
+    def setUp(self):
+        config.use("intraday")
+        self.addCleanup(config.use, "scalp")
+
+    def prices(self, c, i):
+        p = rounds.Prices.__new__(rounds.Prices)
+        p.c, p.inst, p.rate, p.real_spread = c, i, np.full(len(c), RATE), c[:, strategy.AO] - c[:, strategy.BO]
+        p.cutoff = backtest.cutoffs(c[:, 0])
+        return p
+
+    def test_one_trade_matches_the_live_plan_and_exit(self):
+        c = walk(1500, seed=7)
+        c[:, 1:] *= 35.83
+        seen = set()
+        p = self.prices(c, inst("GOLD"))
+        for i in range(0, 1100, 13):
+            if p.cutoff[i] - c[i, 0] < 600:
+                continue
+            for side, name in ((1, "LONG"), (-1, "SHORT")):
+                for pot in (4.0, 20.0, 33.0):
+                    live = inst("GOLD", bid=c[i, strategy.BO], offer=c[i, strategy.AO])
+                    live.decimals = 12  # the simulator does not round prices to the tick
+                    plan = risk.plan(live, name, pot, RATE)
+                    end = strategy.replay_exit(c, name, plan["entry"], plan["stop"], plan["target"], c[i, 0],
+                                               min(c[i, 0] + 6 * 3600, p.cutoff[i]))
+                    pnl, when_, result = rounds.one_trade(p, side, i, pot, config.CONVERSION_FEE)
+                    self.assertEqual((result, when_), (end[0], end[2]))
+                    self.assertAlmostEqual(pnl, risk.net_gbp((end[1] - plan["entry"]) * side * plan["size"], RATE), places=6)
+                    seen.add(result)
+        self.assertEqual(seen, {"TARGET", "STOP", "TIME"})
+
+    def test_too_small_pot_and_wide_spread_are_skipped(self):
+        c = walk(400)
+        c[:, 1:] *= 35.83
+        p = self.prices(c, inst("GOLD"))
+        self.assertIsNone(rounds.one_trade(p, 1, 5, 1.0, 0.007))
+        p.real_spread = np.full(len(c), 50.0)
+        self.assertIsNone(rounds.one_trade(p, 1, 5, 20.0, 0.007))
+
+    def run_rounds(self, result):
+        """A made-up market where every trade ends the same way."""
+        c = walk(400)
+        c[:, 1:] *= 35.83
+        p = self.prices(c, inst("GOLD"))
+        rows = [(c[0, 0] + 60 * n, 1, 0, 0) for n in range(300)]
+        fake = lambda _, side, i, pot, fee: (pot * result, 0.0, "TARGET" if result > 0 else "STOP") if pot > 1.2 else None
+        with mock.patch.object(rounds, "one_trade", fake), mock.patch.object(rounds, "broke", lambda _, pot, now: pot < 1.2), \
+                mock.patch.object(config, "MAX_TRADES_PER_DAY", 1000):
+            return rounds.walk([p], rows, [r[0] for r in rows], rows[0][0], 0.007)
+
+    def test_rounds_end_at_double_or_bust(self):
+        won, lost = self.run_rounds(0.20), self.run_rounds(-0.10)
+        self.assertEqual((won[0], len(won[3])), ("WIN", 4))       # 20, 24, 28.8, 34.56, 41.47
+        self.assertEqual((lost[0], len(lost[3])), ("BUST", 27))   # 20 * 0.9^27 = 1.16
+
+    def test_daily_limit(self):
+        c = walk(400)
+        c[:, 1:] *= 35.83
+        p = self.prices(c, inst("GOLD"))
+        rows = [(c[0, 0] + 60 * n, 1, 0, 0) for n in range(300)]
+        with mock.patch.object(rounds, "one_trade", lambda *a: (0.0, 0.0, "TIME")):
+            self.assertEqual(len(rounds.walk([p], rows, [r[0] for r in rows], rows[0][0], 0.007, fixed=True)[3]), 5)
 
 
 class LiveBlock(unittest.TestCase):
