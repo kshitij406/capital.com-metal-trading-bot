@@ -14,7 +14,7 @@ import config
 import history
 import risk
 import strategy
-from backtest import cutoffs
+from backtest import TESTED_RULE, cutoffs
 from strategy import AC, AH, AL, AO, BC, BH, BL, BO, T
 
 RANDOM_RUNS = 60
@@ -45,7 +45,7 @@ class Prices:
 
     def __init__(self, inst, fx_time, fx_rate, costs=True):
         c = history.load(inst.epic)
-        signal = strategy.signals(strategy.features(c), "momentum", config.RULES["momentum"], risk.rule_target(inst.margin_pct))
+        signal = strategy.signals(strategy.features(c), "momentum", TESTED_RULE, risk.rule_target(inst.margin_pct))
         self.inst, self.cutoff = inst, cutoffs(c[:, T])
         self.rate = fx_rate[np.clip(np.searchsorted(fx_time, c[:, T], "right") - 1, 0, None)]
         self.real_spread = c[:, AO] - c[:, BO]

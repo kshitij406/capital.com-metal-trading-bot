@@ -23,6 +23,7 @@ from strategy import AC, AH, AL, AO, BC, BH, BL, BO, T
 GRID = [(kind, dict(bars=n, push=p, reach=r)) for kind, bars, pushes in
         (("breakout", (15, 30, 60), (0.0, 0.5, 1.5)), ("momentum", (5, 10, 20), (1.5, 2.0, 2.5)))
         for n, p, r in product(bars, pushes, (0.5, 1.0, 1.5))]
+TESTED_RULE = {"bars": 20, "push": 2.0, "reach": 1.5}  # the momentum rule this chose; dropped from the bot since
 RANDOM_RUNS = 200
 ROUNDS = 4000
 

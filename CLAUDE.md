@@ -12,6 +12,9 @@ Demo only until the owner asks for live mode. Start: `python bot.py`. Tests: `py
 - discord_bot.py: webhook messages and server-locked commands
 - history.py: downloads 1-minute candles. backtest.py: the scalp backtest. rounds.py: full rounds of the default mode
 
+Strategy work has stopped. config.RULES is empty, so bot.py refuses to start. Do not add a rule unless the owner asks.
+The backtests keep the rule they tested in backtest.TESTED_RULE. README.md has the results.
+
 config.MODE is "intraday" by default. "scalp" is an option and stays off unless the owner asks.
 The whole two-year history has now been looked at. Do not tune on it: a new rule needs new data for an honest test.
 

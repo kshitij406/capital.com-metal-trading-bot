@@ -943,6 +943,19 @@ class RoundSimulator(unittest.TestCase):
             self.assertEqual(len(rounds.walk([p], rows, [r[0] for r in rows], rows[0][0], 0.007, fixed=True)[3]), 5)
 
 
+class NoRule(unittest.TestCase):
+    def test_bot_refuses_to_start_without_an_entry_rule(self):
+        self.assertEqual(config.RULES, {})
+        self.assertEqual(strategy.detect(walk(200), 0.0027), [])
+        with mock.patch.object(sys, "argv", ["bot.py"]), mock.patch.object(bot_module, "CapitalAPI"), \
+                mock.patch.object(bot_module, "load_env", return_value={}), mock.patch.object(bot_module.logging, "basicConfig"), \
+                mock.patch.object(bot_module.logging.handlers, "RotatingFileHandler"), \
+                mock.patch.object(bot_module, "single_instance") as lock:
+            with self.assertRaisesRegex(SystemExit, "no entry rule"):
+                bot_module.main()
+        lock.assert_not_called()
+
+
 class LiveBlock(unittest.TestCase):
     CREDS = {"CAPITAL_API_KEY": "k", "CAPITAL_EMAIL": "e", "CAPITAL_PASSWORD": "p"}
 

@@ -574,6 +574,8 @@ def main():
             log.info("setup: %s", {k: round(r[k], 5) if isinstance(r[k], float) else r[k] for k in r.keys() if r[k] is not None})
         return
 
+    if not config.RULES:
+        raise SystemExit("REFUSING TO START: no entry rule is configured. The last one did worse than random entries; see README.md.")
     lock = single_instance()  # noqa: F841 - held until exit
     from discord_bot import Commands, webhook_notifier
     store, wake = Store(), threading.Event()

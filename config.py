@@ -35,11 +35,11 @@ MIN_TIME_LEFT = timedelta(minutes=10)  # do not enter with less than this until 
 NEWS_BEFORE = timedelta(minutes=5)  # no entries from this long before major news
 NEWS_AFTER = timedelta(minutes=15)
 
-# Entry rules, tuned by backtest.py on the oldest 70% of two years of 1-minute history. Breakouts tested worse and
-# were dropped. This rule did NOT beat random entries on the newest 30%: see backtest_results.txt.
-# "reach" is a typical hour's move over the RULE_TARGET distance. That distance is fixed, so both modes get the same signals.
+# Entry rules. Empty on purpose: the momentum rule did worse than random entries and was dropped, so the bot refuses to
+# start. The backtests keep the rule they tested in backtest.TESTED_RULE.
+RULES = {}
+# A rule's "reach" is a typical hour's move over the RULE_TARGET distance, which is the same in both modes.
 RULE_TARGET = 0.05
-RULES = {"momentum": {"bars": 20, "push": 2.0, "reach": 1.5}}
 
 TOP_SETUPS = 3
 AI_TIMEOUT = 15
