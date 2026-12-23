@@ -1,4 +1,4 @@
-"""Sizing against the virtual balance, and P&L in GBP."""
+"""Sizing against the pot, the pot and reserve rules, and P&L in GBP."""
 import math
 
 import config
@@ -20,10 +20,9 @@ def margin_gbp(inst, size, rate):
     return size * inst.offer * inst.margin_pct / 100 / rate
 
 
-def can_trade(inst, balance, gbpusd):
-    """Whether the balance covers the minimum size plus the margin buffer."""
-    needed = margin_gbp(inst, inst.min_size, quote_per_gbp(inst.currency, gbpusd))
-    return needed <= balance * (1 - config.MARGIN_BUFFER)
+def can_trade(inst, pot, gbpusd):
+    """Whether the pot covers the minimum size plus the margin buffer."""
+    return margin_gbp(inst, inst.min_size, quote_per_gbp(inst.currency, gbpusd)) <= pot * (1 - config.MARGIN_BUFFER)
 
 
 def net_gbp(quote_pnl, rate):
@@ -32,29 +31,30 @@ def net_gbp(quote_pnl, rate):
     return gross - abs(gross) * config.CONVERSION_FEE if rate != 1.0 else gross
 
 
-def plan(inst, side, chart_stop, balance, gbpusd):
-    """Size, stop and target so the stop nets -20% and the target +42%, or just enough to reach the goal.
+def full_exposure(margin_pct):
+    """Position value over pot at full size, before size rounding."""
+    return (1 - config.MARGIN_BUFFER) * 100 / margin_pct
 
-    Size is limited by margin. When margin binds, the stop widens past the chart stop until it is worth 20%.
-    When less than a full win finishes the round, size falls and the stop widens to stay worth 20%.
-    """
+
+def distances(exposure, fee=config.CONVERSION_FEE):
+    """Stop and target distance as fractions of price."""
+    return config.STOP / exposure / (1 + fee), config.TARGET / exposure / (1 - fee)
+
+
+def plan(inst, side, pot, gbpusd):
+    """Near-full size, with the stop and target prices worth STOP and TARGET of the pot after costs."""
     rate = quote_per_gbp(inst.currency, gbpusd)
-    if not can_trade(inst, balance, gbpusd):
-        raise Skip("balance cannot cover the minimum size")
+    if not can_trade(inst, pot, gbpusd):
+        raise Skip("the pot cannot cover the minimum size")
     fee = config.CONVERSION_FEE if rate != 1.0 else 0.0
-    loss = config.RISK * balance
-    full_win = config.REWARD * balance
-    win = min(full_win, config.GOAL_BALANCE - balance + 0.02)
-
-    by_margin = balance * (1 - config.MARGIN_BUFFER) / margin_gbp(inst, 1, rate)
-    by_risk = loss * rate / (1 + fee) / chart_stop
-    size = min(by_margin, by_risk) * win / full_win
-    size = max(inst.min_size, round(math.floor(size / inst.step + 1e-9) * inst.step, 8))
+    loss, win = config.STOP * pot, config.TARGET * pot
+    most = pot * (1 - config.MARGIN_BUFFER) / margin_gbp(inst, 1, rate)
+    size = max(inst.min_size, round(math.floor(most / inst.step + 1e-9) * inst.step, 8))
 
     stop_distance = loss * rate / (1 + fee) / size
     target_distance = win * rate / (1 - fee) / size
-    if target_distance < config.MIN_TARGET_SPREADS * inst.spread:
-        raise Skip(f"target {target_distance:.6g} is under {config.MIN_TARGET_SPREADS}x the spread {inst.spread:.6g}")
+    if inst.spread > config.MAX_SPREAD * target_distance:
+        raise Skip(f"spread is {inst.spread / target_distance:.0%} of the target distance")
     rule = inst.min_distance
     floor = rule["value"] / 100 * inst.mid if rule["unit"] == "PERCENTAGE" else rule["value"]
     if min(stop_distance, target_distance) < floor:
@@ -62,10 +62,37 @@ def plan(inst, side, chart_stop, balance, gbpusd):
 
     sign = 1 if side == "LONG" else -1
     entry = inst.offer if side == "LONG" else inst.bid
-    stop = round(entry - sign * stop_distance, inst.decimals)
-    target = round(entry + sign * target_distance, inst.decimals)
-    if min(stop, target) <= 0:
-        raise Skip("stop or target would be below zero")
-    return {"size": size, "entry": entry, "stop": stop, "target": target,
+    return {"size": size, "entry": entry, "stop": round(entry - sign * stop_distance, inst.decimals),
+            "target": round(entry + sign * target_distance, inst.decimals),
             "stop_distance": stop_distance, "target_distance": target_distance,
             "margin": margin_gbp(inst, size, rate), "loss": loss, "win": win}
+
+
+# ---- pot and reserve. m is a dict with pot, reserve, mark (the last banking point) and refilled
+
+def new_money():
+    return {"pot": config.START_POT, "reserve": config.START_RESERVE, "mark": config.START_POT, "refilled": 0}
+
+
+def book(m, pnl):
+    """The money after a trade, with any banking done."""
+    m = {**m, "pot": max(0.0, m["pot"] + pnl)}
+    while m["pot"] >= m["mark"] + config.BANK_STEP - 1e-9:
+        m["mark"] += config.BANK_STEP
+        m["pot"] -= config.BANK_AMOUNT
+        m["reserve"] += config.BANK_AMOUNT
+    return m
+
+
+def verdict(m, tradable):
+    """(result or None, money): WIN, BUST, or carry on, after one refill of the pot towards its starting size."""
+    if m["pot"] + m["reserve"] >= config.GOAL - 1e-9:
+        return "WIN", m
+    if tradable(m["pot"]):
+        return None, m
+    move = min(m["reserve"], config.START_POT - m["pot"])
+    if not m["refilled"] and move > 0:
+        m = {**m, "pot": m["pot"] + move, "reserve": m["reserve"] - move, "refilled": 1}
+        if tradable(m["pot"]):
+            return None, m
+    return "BUST", m

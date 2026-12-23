@@ -69,12 +69,13 @@ class Instrument:
         periods = max(0, (now - self.fee_at) // self.fee_every + 1)
         return self.fee_at + periods * self.fee_every
 
-    def deadline(self, now):
-        """Latest time a position opened now may stay open, or None when the market is closed."""
+    def deadline(self, now, flat_by=None):
+        """Latest time a position opened now may stay open, or None when the market is closed. flat_by: before news."""
         end = self.session_end(now)
         if end is None:
             return None
-        return min(now + config.MAX_HOLD, end - config.CLOSE_BEFORE, self.next_fee(now) - config.CLOSE_BEFORE)
+        return min(now + config.MAX_HOLD, end - config.CLOSE_BEFORE, self.next_fee(now) - config.CLOSE_BEFORE,
+                   *([flat_by] if flat_by else []))
 
 
 def _at(day, hhmm, zone):

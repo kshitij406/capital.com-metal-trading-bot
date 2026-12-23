@@ -1,4 +1,4 @@
-"""Aggressive intraday CFD bot for a Capital.com DEMO account.
+"""Scalping CFD bot for a Capital.com DEMO account.
 
     python bot.py             run
     python bot.py --dry-run   one cycle on real demo data, with the real AI call, without placing an order
@@ -14,7 +14,8 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -24,6 +25,7 @@ import risk
 import strategy
 from capital_api import CapitalAPI, assert_demo_only, load_env
 from market import Instrument
+from news import News
 from store import Store, when
 
 log = logging.getLogger("bot")
@@ -37,6 +39,11 @@ CLOSE_DETAILS_WAIT = timedelta(minutes=5)
 
 def is_valid_price(candidate, reference):
     return bool(candidate) and candidate > 0 and abs(candidate - reference) / reference <= CLOSE_PRICE_MAX_DEVIATION
+
+
+def utc(text):
+    """Capital sends UTC times without an offset."""
+    return datetime.fromisoformat(text).replace(tzinfo=timezone.utc).isoformat()
 
 
 def opened_deal_id(confirmation):
@@ -77,10 +84,12 @@ def close_reason(source, exit_price, trade):
 
 
 class Bot:
-    def __init__(self, api, store, decide=ai.decide, notify=print, dry_run=False, sleep=time.sleep):
+    def __init__(self, api, store, decide=ai.decide, notify=print, dry_run=False, sleep=time.sleep,
+                 news=None):
         self.api, self.store, self.decide, self.notify = api, store, decide, notify
         self.dry_run, self.sleep = dry_run, sleep
-        self.instruments, self.hourly, self.last_bar = {}, {}, None
+        self.news = news or News(notify)
+        self.instruments, self.last_bar = {}, None
 
     # ---- market data
 
@@ -90,13 +99,6 @@ class Bot:
 
     def gbpusd(self):
         return (self.instruments.get("GBPUSD") or self.refresh("GBPUSD")).mid
-
-    def hourly_candles(self, epic, now):
-        hour = now.replace(minute=0, second=0, microsecond=0)
-        if self.hourly.get(epic, (None,))[0] != hour:
-            prices = self.api.get_candles(epic, "HOUR", 500)["prices"]
-            self.hourly[epic] = (hour, strategy.closed_candles(prices, now, timedelta(hours=1)))
-        return self.hourly[epic][1]
 
     # ---- one pass of the loop
 
@@ -115,9 +117,10 @@ class Bot:
         if not trade:
             self.check_round(now)
         bar = int(now.timestamp() // config.BAR.total_seconds())
-        if bar != self.last_bar and now.timestamp() % config.BAR.total_seconds() >= 5:
+        if bar != self.last_bar and now.timestamp() % config.BAR.total_seconds() >= 2:
             self.last_bar = bar  # set first, so a failing cycle is not repeated on the same candle
             self.cycle(now)
+            self.follow_rejected(now)
         return True
 
     def kill(self, trade):
@@ -135,63 +138,71 @@ class Bot:
         rnd = self.store.current_round(now)
         if not rnd["counted"] and now >= config.COUNT_FROM:
             result = "PRACTICE"
-        elif rnd["balance"] >= config.GOAL_BALANCE:
-            result = "WIN"
-        elif self.is_bust(rnd["balance"]):
-            result = "BUST"
         else:
+            result, money = risk.verdict(rnd, self.tradable)
+            if money["refilled"] != rnd["refilled"]:
+                self.store.set_money(rnd["id"], money)
+                self.notify(f"♻️ Pot refilled once from the reserve: pot £{money['pot']:.2f}, reserve £{money['reserve']:.2f}")
+        if not result:
             return
+        rnd = self.store.current_round(now)
         self.store.end_round(rnd["id"], result, now)
         label = "" if rnd["counted"] else " (practice, not counted)"
-        self.notify(f"🏁 Round {rnd['id']} ended: **{result}** at £{rnd['balance']:.2f}{label}\n"
+        self.notify(f"🏁 Round {rnd['id']} ended: **{result}** with £{rnd['pot'] + rnd['reserve']:.2f}{label}\n"
                     f"Counted so far: {self.store.results() or 'none'} | Exits: {self.store.exits() or 'none'}\n"
-                    f"New round starts at £{config.START_BALANCE:.2f}")
+                    f"New round: £{config.START_POT:.0f} pot, £{config.START_RESERVE:.0f} reserve")
         self.store.current_round(now)
 
-    def is_bust(self, balance):
-        if balance >= config.START_BALANCE:
-            return False
+    def tradable(self, pot):
+        """Whether the pot covers the minimum size of anything."""
         for epic in config.EPICS:
             if epic not in self.instruments:
                 self.refresh(epic)
-        return not any(risk.can_trade(i, balance, self.gbpusd()) for i in self.instruments.values())
+        return any(risk.can_trade(i, pot, self.gbpusd()) for i in self.instruments.values())
 
     # ---- finding a trade
 
+    def load(self, now):
+        """Fresh prices and closed 1-minute candles of every instrument, fetched side by side."""
+        def one(epic):
+            self.refresh(epic)
+            return epic, strategy.closed(self.api.get_candles(epic, "MINUTE", strategy.NEEDED)["prices"], now)
+        with ThreadPoolExecutor(len(config.EPICS)) as pool:
+            return dict(pool.map(one, config.EPICS))
+
     def scan(self, now, rnd):
         """Log every setup and return the tradable ones, best first."""
-        found = []
-        for epic in config.EPICS:
-            self.refresh(epic)
-        for epic in config.EPICS:
+        found, quiet = [], []
+        self.news.refresh(now)
+        for epic, candles in self.load(now).items():
             inst = self.instruments[epic]
-            deadline = inst.deadline(now)
-            if inst.status != "TRADEABLE" or deadline is None or deadline <= now + config.BAR:
-                log.info("%s: closed or too near the close", epic)
+            news, flat_by = self.news.check(epic, now)
+            deadline = inst.deadline(now, flat_by)
+            if inst.status != "TRADEABLE" or deadline is None:
+                quiet.append(f"{epic} closed")
                 continue
-            candles = strategy.closed_candles(self.api.get_candles(epic)["prices"], now)
-            if not candles or now - candles[-1]["t"] > 2 * config.BAR:
-                log.info("%s: no fresh closed candle", epic)
+            if not len(candles) or now.timestamp() - candles[-1][strategy.T] > 120:
+                quiet.append(f"{epic} no fresh candle")
                 continue
-            setups = strategy.detect(candles)
-            log.info("%s: %d setup(s), spread %.6g", epic, len(setups), inst.spread)
-            for s in setups:
-                row = {"ts": now.isoformat(), "round_id": rnd["id"], "epic": epic, "kind": s["kind"],
-                       "side": s["side"], "strength": s["strength"], "spread": inst.spread}
+            lost = self.store.last_loss(epic)
+            blocked = (f"news: {news}" if news else
+                       "too little time before the forced exit" if deadline - now < config.MIN_TIME_LEFT else
+                       "cooldown after a loss" if lost and now - lost < config.LOSS_COOLDOWN else None)
+            for s in strategy.detect(candles, risk.distances(risk.full_exposure(inst.margin_pct))[1]):
+                row = {"ts": now.isoformat(), "round_id": rnd["id"], "epic": epic, "kind": s["kind"], "side": s["side"],
+                       "score": s["score"], "spread": inst.spread, "deadline": deadline.isoformat()}
                 try:
-                    plan = risk.plan(inst, s["side"], s["chart_stop"], rnd["balance"], self.gbpusd())
+                    if blocked:
+                        raise risk.Skip(blocked)
+                    plan = risk.plan(inst, s["side"], rnd["pot"], self.gbpusd())
                 except risk.Skip as e:
                     self.store.add_setup(**row, status=f"skipped: {e}")
                     continue
-                variance = strategy.expected_variance(self.hourly_candles(epic, now), candles, now, deadline)
-                target, stop = plan["target_distance"] / inst.mid, plan["stop_distance"] / inst.mid
-                points, reach = strategy.score(s["strength"], target, variance)
-                odds = strategy.exit_odds(target, stop, variance)
-                row.update(score=points, reach=reach, p_target=odds[0], p_stop=odds[1], p_time=odds[2],
-                           entry=plan["entry"], stop=plan["stop"], target=plan["target"], size=plan["size"])
-                found.append({**s, "epic": epic, "score": points, "odds": odds, "plan": plan, "ref": inst.mid,
-                              "candles": candles, "deadline": deadline, "row": self.store.add_setup(**row, status="found"),
-                              "expires": candles[-1]["t"] + 2 * config.BAR})
+                row.update(entry=plan["entry"], stop=plan["stop"], target=plan["target"], size=plan["size"])
+                found.append({**s, "epic": epic, "plan": plan, "ref": inst.mid, "candles": candles, "deadline": deadline,
+                              "row": self.store.add_setup(**row, status="found"),
+                              "expires": candles[-1][strategy.T] + 120})  # when the next candle closes
+        log.info("scan: %d setup(s)%s", len(found), f"; {', '.join(quiet)}" if quiet else "")
         return sorted(found, key=lambda s: -s["score"])
 
     def cycle(self, now):
@@ -212,7 +223,8 @@ class Bot:
             else:
                 top.append(s)
         if not top:
-            log.info("cycle: %d setup(s), none sent to the AI%s", len(found), f" ({blocked})" if blocked else "")
+            if found:
+                log.info("none sent to the AI (%s)", blocked)
             return
 
         answer = self.decide(self.payload(now, top))
@@ -230,37 +242,55 @@ class Bot:
     def payload(self, now, top):
         def tidy(x):
             return float(f"{x:.7g}")
-        candles = {s["epic"]: [[f"{c['t']:%H:%M}", *(tidy(c[k]) for k in "ohlc")] for c in s["candles"][-36:]] for s in top}
+
+        def table(c, n):
+            mid = (c[:, 1:5] + c[:, 5:9]) / 2
+            return [[f"{datetime.fromtimestamp(t, timezone.utc):%H:%M}", *map(tidy, m)] for t, m in zip(c[-n:, 0], mid[-n:])]
         return {
             "time_utc": f"{now:%A %Y-%m-%d %H:%M}",
             "setups": [{
                 "id": f"S{n}", "instrument": s["epic"], "type": s["kind"], "side": s["side"], "score": s["score"],
                 "entry": s["plan"]["entry"], "stop": s["plan"]["stop"], "target": s["plan"]["target"],
-                "spread": tidy(self.instruments[s["epic"]].spread), "average_5min_range": tidy(s["atr"]),
+                "spread": tidy(self.instruments[s["epic"]].spread), "typical_hour_move": tidy(s["typical_hour_move"]),
                 "minutes_until_forced_exit": int((s["deadline"] - now).total_seconds() // 60),
-                "random_walk_odds": dict(zip(("target", "stop", "time_limit"), (round(p, 3) for p in s["odds"]))),
             } for n, s in enumerate(top, 1)],
-            "candles_5min_open_high_low_close": candles}
+            "candles_1min_open_high_low_close": {s["epic"]: table(s["candles"], 30) for s in top},
+            "candles_5min_open_high_low_close": {s["epic"]: table(strategy.five_minute(s["candles"]), 24) for s in top}}
+
+    def follow_rejected(self, now):
+        """Record what the setups the AI turned down would have done, spread and conversion included."""
+        for s in self.store.rejected_to_follow(now):
+            asked, deadline = when(s["ts"]), when(s["deadline"])
+            prices = self.api.get_candles(s["epic"], "MINUTE", 100, f"{asked:%Y-%m-%dT%H:%M:%S}", f"{deadline:%Y-%m-%dT%H:%M:%S}")
+            end = strategy.replay_exit(strategy.closed(prices["prices"], now), s["side"], s["entry"], s["stop"], s["target"],
+                                       asked.timestamp(), deadline.timestamp())
+            if end is None:
+                self.store.update_setup(s["id"], would_exit="NO DATA")
+                continue
+            rate = risk.quote_per_gbp(self.instruments[s["epic"]].currency, self.gbpusd())
+            pnl = risk.net_gbp((end[1] - s["entry"]) * strategy.SIGN[s["side"]] * s["size"], rate)
+            self.store.update_setup(s["id"], would_exit=end[0], would_pnl=round(pnl, 4))
+            log.info("rejected setup %d %s %s would have ended %s, £%+.2f", s["id"], s["side"], s["epic"], end[0], pnl)
 
     # ---- entering
 
-    def recheck(self, s, balance):
+    def recheck(self, s, pot):
         """Fresh plan at the current price, or Skip when the setup no longer stands."""
         inst, now = self.refresh(s["epic"]), self.api.now()
-        sign = strategy.SIGN[s["side"]]
-        if now >= s["expires"]:
+        news, flat_by = self.news.check(s["epic"], now)
+        deadline = inst.deadline(now, flat_by)
+        if now.timestamp() >= s["expires"]:
             raise risk.Skip("expired: a newer candle has closed")
-        if inst.status != "TRADEABLE" or not inst.deadline(now):
-            raise risk.Skip("expired: market closed")
-        if abs(inst.mid - s["ref"]) > 0.5 * s["atr"]:
+        if inst.status != "TRADEABLE" or news or not deadline or deadline - now < config.MIN_TIME_LEFT:
+            raise risk.Skip("expired: market closing or news")
+        plan = risk.plan(inst, s["side"], pot, self.gbpusd())
+        if abs(inst.mid - s["ref"]) > 0.2 * plan["target_distance"]:
             raise risk.Skip("expired: price moved away")
-        if s["level"] is not None and (inst.mid - s["level"]) * sign <= 0:
-            raise risk.Skip("expired: price fell back through the breakout level")
-        return risk.plan(inst, s["side"], s["chart_stop"], balance, self.gbpusd()), inst.deadline(now)
+        return plan, deadline
 
     def enter(self, s, rnd, answer):
         try:
-            plan, deadline = self.recheck(s, rnd["balance"])
+            plan, deadline = self.recheck(s, rnd["pot"])
         except risk.Skip as e:
             log.info("not entered: %s", e)
             self.store.update_setup(s["row"], status=str(e))
@@ -383,10 +413,10 @@ class Bot:
         for a in self.api.get_activity(when(trade["sent_at"]) - timedelta(seconds=5), trade["deal_id"]):
             d = a.get("details") or {}
             if "openPrice" in d and is_valid_price(d.get("level"), trade["entry"]):
-                return d["level"], a.get("source"), a["dateUTC"]
+                return d["level"], a.get("source"), utc(a["dateUTC"])
         c = self.api.get_confirmation(f"p_{trade['deal_id']}")
         if c and c.get("status") == "CLOSED" and is_valid_price(c.get("level"), trade["entry"]):
-            return c["level"], None, c["date"]
+            return c["level"], None, utc(c["date"])
         return None
 
     def reported_pnl(self, trade):
@@ -434,7 +464,7 @@ class Bot:
         if broker is not None and abs(pnl - broker) > max(RECONCILIATION_TOLERANCE, abs(pnl) * 0.03):
             self.notify(f"⚠️ P&L mismatch on {trade['epic']}: bot £{pnl:.2f}, Capital £{broker:.2f}")
         self.notify(f"{'🟢' if pnl >= 0 else '🔴'} **CLOSED {trade['side']} {trade['epic']} [{reason}]** at {price:g}\n"
-                    f"P&L £{pnl:+.2f} after costs | Round {rnd['id']} balance £{rnd['balance']:.2f}\n"
+                    f"P&L £{pnl:+.2f} after costs | Pot £{rnd['pot']:.2f}, reserve £{rnd['reserve']:.2f}\n"
                     f"All exits: {self.store.exits()}")
 
     # ---- start-up
@@ -459,9 +489,13 @@ class Bot:
         for epic in config.EPICS:
             i = self.refresh(epic)
             rate = risk.quote_per_gbp(i.currency, self.gbpusd())
-            ok = risk.can_trade(i, config.START_BALANCE, self.gbpusd())
+            try:
+                risk.plan(i, "LONG", config.START_POT, self.gbpusd())
+                verdict = "OK"
+            except risk.Skip as e:
+                verdict = f"SKIP NOW: {e}"
             end = i.session_end(self.api.now())
-            lines.append(f"{epic:7} {'OK ' if ok else 'NOT TRADABLE WITH £20'} leverage {i.leverage:.0f}:1, "
+            lines.append(f"{epic:7} {verdict}, leverage {i.leverage:.0f}:1, "
                          f"spread {i.spread:.6g}, min size {i.min_size:g} (margin £{risk.margin_gbp(i, i.min_size, rate):.2f}), "
                          f"{f'open until {end:%a %H:%M}' if end else 'closed'}, fee {i.next_fee(self.api.now()):%a %H:%M} UTC")
         return "\n".join(lines)
@@ -472,12 +506,14 @@ def status_text(store):
     trade = store.active_trade()
     lines = ["⏸️ Paused" if store.flag("paused") else "▶️ Running (demo)"]
     if rnd:
-        lines.append(f"Round {rnd['id']}: £{rnd['balance']:.2f} of £{config.GOAL_BALANCE:.0f}"
+        lines.append(f"Round {rnd['id']}: pot £{rnd['pot']:.2f} + reserve £{rnd['reserve']:.2f} of £{config.GOAL:.0f}"
                      f"{'' if rnd['counted'] else ' (practice, not counted)'}")
     lines.append(f"{trade['status']}: {trade['side']} {trade['epic']} size {trade['size']:g} at {trade['entry']:g}, "
                  f"stop {trade['stop']:g}, target {trade['target']:g}, closes by {when(trade['deadline']):%H:%M} UTC"
                  if trade else "No open trade")
     lines.append(f"Counted rounds: {store.results() or 'none yet'} | Exits: {store.exits() or 'none yet'}")
+    missed = store.rejected_results()
+    lines.append(f"Setups the AI turned down: {missed['n']} followed, {missed['wins']} would have won, £{missed['pnl']:+.2f} in total")
     return "\n".join(lines)
 
 
@@ -522,9 +558,12 @@ def main():
     api = CapitalAPI(env)
 
     if args.dry_run:
-        bot = Bot(api, Store(":memory:"), notify=lambda t: log.info("%s", t), dry_run=True)
+        bot = Bot(api, Store(":memory:"), notify=lambda t: log.info("%s", t), dry_run=True,
+                  news=News(log.warning, config.NEWS_CACHE))
         log.info("instruments:\n%s", bot.instrument_report())
         bot.cycle(api.now())
+        log.info("news: calendar %s, this week's events for us: %s", "read" if bot.news.available(api.now()) else "UNAVAILABLE",
+                 [f"{t:%a %H:%M} {c} {n}" for t, c, n in bot.news.events] or "none")
         for r in bot.store.db.execute("SELECT * FROM setups ORDER BY score DESC"):
             log.info("setup: %s", {k: round(r[k], 5) if isinstance(r[k], float) else r[k] for k in r.keys() if r[k] is not None})
         return
@@ -540,7 +579,8 @@ def main():
         raise SystemExit(commands.error)
     keep_awake()
 
-    bot = Bot(api, store, notify=webhook_notifier(env["DISCORD_WEBHOOK_URL"]))
+    notify = webhook_notifier(env["DISCORD_WEBHOOK_URL"])
+    bot = Bot(api, store, notify=notify, news=News(notify, config.NEWS_CACHE))
     ready, failures = False, 0
     while True:
         try:
@@ -558,7 +598,7 @@ def main():
             log.exception("tick failed")
             if failures == 3:
                 bot.notify(f"⚠️ Repeated errors ({type(e).__name__}). Still trying; stop and target remain at Capital.")
-        wake.wait(min(60, 10 * max(1, failures)))
+        wake.wait(min(60, 10 * failures) or 3)
         wake.clear()
 
 

@@ -38,7 +38,7 @@ class CapitalAPI:
         self._key, self._email, self._password = (
             env["CAPITAL_API_KEY"], env["CAPITAL_EMAIL"], env["CAPITAL_PASSWORD"])
         self._tokens = {}
-        self._gate = threading.Lock()
+        self._gate, self._login_gate = threading.Lock(), threading.Lock()
         self._last = 0.0
         self._offset = timedelta(0)
 
@@ -62,14 +62,19 @@ class CapitalAPI:
         resp.raise_for_status()
         self._tokens = {k: resp.headers[k] for k in ("CST", "X-SECURITY-TOKEN")}
 
+    def _renew(self, stale):
+        """Log in once when several requests find the session expired together."""
+        with self._login_gate:
+            if self._tokens == stale:
+                self.login()
+            return self._tokens
+
     def _request(self, method, path, **kwargs):
-        if not self._tokens:
-            self.login()
-        resp = self._send(method, path, headers=self._tokens, **kwargs)
+        used = self._tokens or self._renew({})
+        resp = self._send(method, path, headers=used, **kwargs)
         # A POST is never repeated here: the caller must first check whether the order exists.
         if resp.status_code == 401 and method != "POST":
-            self.login()
-            resp = self._send(method, path, headers=self._tokens, **kwargs)
+            resp = self._send(method, path, headers=self._renew(used), **kwargs)
         resp.raise_for_status()
         return resp.json()
 
@@ -84,7 +89,7 @@ class CapitalAPI:
     def get_market(self, epic):
         return self._request("GET", f"/api/v1/markets/{epic}")
 
-    def get_candles(self, epic, resolution="MINUTE_5", max_candles=60, from_date=None, to_date=None):
+    def get_candles(self, epic, resolution="MINUTE", max_candles=200, from_date=None, to_date=None):
         params = {"resolution": resolution, "max": max_candles}
         if from_date:
             params["from"] = from_date

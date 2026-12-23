@@ -10,3 +10,4 @@ stats.json
 .DS_Store
 bot_state.db*
 bot.log*
+.news_cache.json

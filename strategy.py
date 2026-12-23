@@ -1,107 +1,114 @@
-"""Breakout and momentum setups on closed 5-minute candles, scored on strength and on reaching the target in time."""
-import math
-from datetime import datetime, timedelta, timezone
+"""Entry rules on closed 1-minute and 5-minute candles, and the exit rule. The bot and the backtest share this file."""
+from datetime import datetime, timezone
+
+import numpy as np
 
 import config
 
-BREAKOUT_BARS = 36   # 3 hours
-MOMENTUM_BARS = 12   # 1 hour
-ATR_BARS = 14
-MIN_CANDLES = BREAKOUT_BARS + 1
+T, BO, BH, BL, BC, AO, AH, AL, AC = range(9)  # columns: time, bid open high low close, ask open high low close
+VOL_BARS = 60
+TREND_BARS = 6      # 5-minute candles
+NEEDED = 200        # 1-minute candles the live bot loads
 SIGN = {"LONG": 1, "SHORT": -1}
 
 
-def closed_candles(prices, now, length=config.BAR):
-    """Mid-price candles, oldest first, without the one still forming."""
-    out = []
-    for p in prices:
-        start = datetime.fromisoformat(p["snapshotTimeUTC"]).replace(tzinfo=timezone.utc)
-        if start + length <= now:
-            o, h, l, c = ((p[k]["bid"] + p[k]["ask"]) / 2 for k in ("openPrice", "highPrice", "lowPrice", "closePrice"))
-            out.append({"t": start, "o": o, "h": h, "l": l, "c": c})
-    return sorted(out, key=lambda c: c["t"])
+def candle_rows(prices):
+    """API candles as rows in the column order above."""
+    return [[datetime.fromisoformat(p["snapshotTimeUTC"]).replace(tzinfo=timezone.utc).timestamp(),
+             *(p[k][s] for s in ("bid", "ask") for k in ("openPrice", "highPrice", "lowPrice", "closePrice"))]
+            for p in prices]
 
 
-def atr(candles):
-    ranges = [max(b["h"], a["c"]) - min(b["l"], a["c"]) for a, b in zip(candles[-ATR_BARS - 1:], candles[-ATR_BARS:])]
-    return sum(ranges) / len(ranges)
+def closed(prices, now):
+    """Candle array, oldest first, without the one still forming."""
+    rows = sorted(r for r in candle_rows(prices) if r[T] + 60 <= now.timestamp())
+    return np.array(rows) if rows else np.empty((0, 9))
 
 
-def detect(candles):
-    """Every setup on the last closed candle. chart_stop is a distance from the close."""
-    if len(candles) < MIN_CANDLES:
+def five_minute(c):
+    """Closed 5-minute candles built from 1-minute candles, same columns. The first may be partial and is dropped."""
+    five = c[:, T] // 300
+    starts = np.flatnonzero(np.append(True, np.diff(five) != 0))
+    ends = np.append(starts[1:], len(c)) - 1
+    out = np.column_stack([five[starts] * 300, *(col for o, h, l, k in ((BO, BH, BL, BC), (AO, AH, AL, AC)) for col in (
+        c[starts, o], np.maximum.reduceat(c[:, h], starts), np.minimum.reduceat(c[:, l], starts), c[ends, k]))])
+    return out[1:][out[1:, T] + 300 <= c[-1, T] + 60]
+
+
+def features(c):
+    """Per candle, from that candle and earlier ones only."""
+    t, close = c[:, T], (c[:, BC] + c[:, AC]) / 2
+    change = np.diff(np.log(close), prepend=np.log(close[0]))
+    total = np.cumsum(change ** 2)
+    vol = np.full(len(c), np.nan)
+    vol[VOL_BARS:] = np.sqrt((total[VOL_BARS:] - total[:-VOL_BARS]) / VOL_BARS)  # typical 1-minute move
+    fresh = np.zeros(len(c), bool)
+    fresh[VOL_BARS:] = t[VOL_BARS:] - t[:-VOL_BARS] <= 90 * 60  # not across a market close
+
+    # direction of the last half hour on closed 5-minute candles
+    five = t // 300
+    last = np.flatnonzero(np.append(np.diff(five) != 0, True))
+    done = np.searchsorted(five[last], (t + 60) // 300) - 1
+    trend = np.where(done >= TREND_BARS, np.sign(close[last][done] - close[last][done - TREND_BARS]), 0)
+    return {"close": close, "high": (c[:, BH] + c[:, AH]) / 2, "low": (c[:, BL] + c[:, AL]) / 2,
+            "vol": vol, "fresh": fresh, "trend": trend}
+
+
+def rolling_before(x, n, best):
+    """Highest or lowest of the n values before each one."""
+    out = np.full(len(x), np.nan)
+    if len(x) > n:
+        out[n:] = best(np.lib.stride_tricks.sliding_window_view(x[:-1], n), axis=1)
+    return out
+
+
+def signals(f, kind, rule, target_fraction):
+    """(side, score) per candle: side is 1, -1 or 0. A signal fires on the candle where the condition turns true."""
+    close, unit, n = f["close"], f["close"] * f["vol"], rule["bars"]
+    reach = f["vol"] * np.sqrt(60) / target_fraction  # a typical hour's move against the target distance
+    with np.errstate(invalid="ignore", divide="ignore"):
+        if kind == "breakout":
+            up = (close - rolling_before(f["high"], n, np.max)) / unit
+            down = (rolling_before(f["low"], n, np.min) - close) / unit
+        else:
+            up = np.full(len(close), np.nan)
+            up[n:] = (close[n:] - close[:-n]) / (unit[n:] * np.sqrt(n))
+            down = -up
+        good = f["fresh"] & (reach >= rule["reach"])
+        long, short = (good & (x > rule["push"]) & (f["trend"] == s) for x, s in ((up, 1), (down, -1)))
+        strength = np.where(long, up, np.where(short, down, 0)) / (rule["push"] + 2)
+    side = long.astype(int) - short.astype(int)
+    turned = side != np.concatenate(([0], side[:-1]))
+    score = 50 * np.minimum(1, strength) + 50 * np.minimum(1, np.nan_to_num(reach) / 3)
+    return np.where(turned, side, 0), score
+
+
+def detect(c, target_fraction):
+    """Setups on the newest closed candle."""
+    if len(c) <= VOL_BARS + 1:
         return []
-    last, unit, found = candles[-1], atr(candles), []
-    if unit <= 0:
-        return []
-
-    before = candles[-BREAKOUT_BARS - 1:-1]
-    for side, level in (("LONG", max(c["h"] for c in before)), ("SHORT", min(c["l"] for c in before))):
-        beyond = (last["c"] - level) * SIGN[side]
-        if beyond > 0:
-            found.append({
-                "kind": "breakout", "side": side, "level": level, "atr": unit,
-                "strength": 0.5 * min(1, beyond / unit) + 0.5 * min(1, (last["h"] - last["l"]) / (2 * unit)),
-                "chart_stop": max(1.5 * unit, beyond + 0.5 * unit)})
-
-    window = candles[-MOMENTUM_BARS - 1:]
-    net = window[-1]["c"] - window[0]["c"]
-    path = sum(abs(b["c"] - a["c"]) for a, b in zip(window, window[1:]))
-    efficiency = abs(net) / path if path else 0
-    push = abs(net) / (unit * math.sqrt(MOMENTUM_BARS))
-    if efficiency >= 0.4 and push >= 0.6:  # a push of 0.6 is about one standard deviation
-        side = "LONG" if net > 0 else "SHORT"
-        swing = last["c"] - min(c["l"] for c in window) if net > 0 else max(c["h"] for c in window) - last["c"]
-        found.append({
-            "kind": "momentum", "side": side, "level": None, "atr": unit,
-            "strength": 0.5 * min(1, push / 1.5) + 0.5 * efficiency,
-            "chart_stop": max(1.5 * unit, swing)})
-    return found
+    f, out = features(c), []
+    for kind, rule in config.RULES.items():
+        side, score = signals(f, kind, rule, target_fraction)
+        if side[-1]:
+            out.append({"kind": kind, "side": "LONG" if side[-1] > 0 else "SHORT", "score": round(float(score[-1]), 1),
+                        "typical_hour_move": float(f["vol"][-1] * np.sqrt(60) * f["close"][-1])})
+    return out
 
 
-def expected_variance(hourly, recent, now, deadline):
-    """Variance of the log return from now to deadline: the usual level for those hours of the day,
-    scaled by how lively the last hours have been against their own usual level."""
-    by_hour = {}
-    for c in hourly:
-        by_hour.setdefault(c["t"].hour, []).append(math.log(c["c"] / c["o"]) ** 2)
-    if not by_hour:
-        return 0.0
-    usual = {h: sum(v) / len(v) for h, v in by_hour.items()}
-
-    def usual_between(start, end):
-        total, t = 0.0, start
-        while t < end:
-            step = min(end, t.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1))
-            total += usual.get(t.hour, 0.0) * (step - t).total_seconds() / 3600
-            t = step
-        return total
-
-    bars = recent[-BREAKOUT_BARS:]
-    actual = sum(math.log(c["c"] / c["o"]) ** 2 for c in bars)
-    normal = sum(usual.get(c["t"].hour, 0.0) for c in bars) * config.BAR.total_seconds() / 3600
-    lively = min(2.0, max(0.5, actual / normal)) if normal else 1.0
-    return lively * usual_between(now, deadline)
-
-
-def exit_odds(target, stop, variance):
-    """(target, stop, time limit) probabilities for a driftless random walk between two barriers.
-    target and stop are fractions of price. No edge is assumed, so this compares setups; it does not forecast."""
-    if variance <= 0:
-        return 0.0, 0.0, 1.0
-    width = target + stop
-
-    def hits(start):
-        x = start / width
-        tail = sum(2 / (n * math.pi) * (-1) ** n * math.sin(n * math.pi * x)
-                   * math.exp(-(n * math.pi) ** 2 * variance / (2 * width ** 2)) for n in range(1, 400))
-        return min(1.0, max(0.0, x + tail))
-
-    p_target, p_stop = hits(stop), hits(target)
-    return p_target, p_stop, max(0.0, 1 - p_target - p_stop)
-
-
-def score(strength, target, variance):
-    """0-100: half setup strength, half how much of the target distance a typical move covers in the time left."""
-    reach = min(1.0, math.sqrt(variance) / target)
-    return round(50 * strength + 50 * reach, 1), reach
+def replay_exit(c, side, entry, stop, target, start, deadline):
+    """(result, price, time) of a position on 1-minute candles, or None without data.
+    The stop wins when one candle touches both, and fills at the open when the price jumps past it."""
+    sign = SIGN[side]
+    o, h, l, close = (BO, BH, BL, BC) if sign > 0 else (AO, AH, AL, AC)
+    last = None
+    for r in c:
+        if r[T] < start or r[T] >= deadline:
+            continue
+        worst, best = (r[l], r[h]) if sign > 0 else (r[h], r[l])
+        if (worst - stop) * sign <= 0:
+            return "STOP", (min if sign > 0 else max)(stop, r[o]), r[T] + 60
+        if (best - target) * sign >= 0:
+            return "TARGET", target, r[T] + 60
+        last = "TIME", r[close], r[T] + 60
+    return last

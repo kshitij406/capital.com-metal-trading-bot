@@ -8,13 +8,16 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
+import numpy as np
 import requests
 
 import ai
+import backtest
 import bot as bot_module
 import capital_api
 import config
 import discord_bot
+import news
 import risk
 import strategy
 from bot import Bot
@@ -30,6 +33,9 @@ SPECS = {"GOLD": (3583.48, 3583.98, 5, 0.01, 0.01, 2), "SILVER": (41.017, 41.067
          "US100": (27667.6, 27669.4, 5, 0.001, 0.001, 1), "US500": (7342.9, 7343.3, 5, 0.01, 0.01, 1),
          "EURUSD": (1.06662, 1.06669, 3.333333, 100, 100, 5), "GBPUSD": (1.27354, 1.27367, 3.333333, 100, 100, 5)}
 RATE = (1.27354 + 1.27367) / 2
+# fixed here so that retuning config.RULES does not change what the tests exercise
+RULES = {"breakout": {"bars": 30, "push": 0.5, "reach": 0.5}, "momentum": {"bars": 10, "push": 9.0, "reach": 0.5}}
+QUIET = {"events": [], "check": lambda epic, now: (None, None), "refresh": lambda now: None, "available": lambda now: True}
 
 
 def market(epic, hours=FX_HOURS, bid=None, offer=None):
@@ -46,6 +52,12 @@ def inst(epic, **kw):
     return Instrument.from_api(market(epic, **kw))
 
 
+def candle(start, o, h, l, c, half=0.0):
+    return {"snapshotTimeUTC": f"{start:%Y-%m-%dT%H:%M:%S}",
+            **{k: {"bid": v - half, "ask": v + half} for k, v in
+               (("openPrice", o), ("highPrice", h), ("lowPrice", l), ("closePrice", c))}}
+
+
 class FakeAPI:
     """Capital.com in memory. Response shapes copied from the real demo test trade."""
 
@@ -53,7 +65,7 @@ class FakeAPI:
         self.clock, self.positions, self.activity, self.transactions = now, [], [], []
         self.orders, self.closed, self.confirms, self.prices = [], [], {}, {}
         self.order_mode, self.drop = "ok", ()
-        self.breakout = ()
+        self.breakout, self.later = (), {}
 
     def now(self):
         return self.clock
@@ -64,25 +76,22 @@ class FakeAPI:
     def get_market(self, epic):
         return market(epic, **self.prices.get(epic, {}))
 
-    def get_candles(self, epic, resolution="MINUTE_5", max_candles=60, **_):
-        length = timedelta(hours=1) if resolution == "HOUR" else config.BAR
-        seconds = length.total_seconds()
-        newest = datetime.fromtimestamp(self.clock.timestamp() // seconds * seconds, UTC)
-        live = sum(SPECS[epic][:2]) / 2  # history sits below the live price; a breakout candle closes on it
-        wiggle = live * (0.003 if resolution == "HOUR" else 0.0005)
-        mid = live - 2 * wiggle
-        out = []
+    def get_candles(self, epic, resolution="MINUTE", max_candles=200, from_date=None, to_date=None):
+        if from_date:
+            return {"prices": self.later.get(epic, [])}
+        newest = self.clock.replace(second=0, microsecond=0)
+        live = sum(SPECS[epic][:2]) / 2
+        half = (SPECS[epic][1] - SPECS[epic][0]) / 2
+        rises = epic in self.breakout
+        out, previous = [], None
         for n in range(max_candles):
-            start = newest - length * (max_candles - 1 - n)
-            o, c = mid - wiggle / 2, mid + wiggle / 2
-            if n % 2:
-                o, c = c, o
-            h, l = mid + wiggle, mid - wiggle
-            if epic in self.breakout and resolution != "HOUR" and n >= max_candles - 2:
-                c = h = live
-            out.append({"snapshotTimeUTC": f"{start:%Y-%m-%dT%H:%M:%S}",
-                        **{k: {"bid": v, "ask": v} for k, v in
-                           (("openPrice", o), ("highPrice", h), ("lowPrice", l), ("closePrice", c))}})
+            left = max_candles - 2 - n  # the last closed candle is 0, the one still forming is -1
+            c = live * (1 + (0.0002 if n % 2 else -0.0002) - (0.001 + 0.00003 * left if rises else 0))
+            if left <= 0:
+                c = live
+            o = previous or c
+            out.append(candle(newest - config.BAR * (left + 1), o, max(o, c), min(o, c), c, half))
+            previous = c
         return {"prices": out}
 
     def get_open_positions(self):
@@ -150,13 +159,17 @@ class BotCase(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.dir.cleanup)
         self.api, self.messages = FakeAPI(), []
+        rules = mock.patch.object(config, "RULES", RULES)
+        rules.start()
+        self.addCleanup(rules.stop)
         self.bot = self.start()
 
     def start(self, decide=pick_first, **kw):
         """A fresh process on the same database file."""
         store = Store(os.path.join(self.dir.name, "t.db"))
         self.addCleanup(store.db.close)
-        return Bot(self.api, store, decide=decide, notify=self.messages.append, sleep=self.api.sleep, **kw)
+        return Bot(self.api, store, decide=decide, notify=self.messages.append, sleep=self.api.sleep,
+                   news=kw.pop("news", mock.Mock(**QUIET)), **kw)
 
     def open_trade(self):
         self.api.breakout = ("GOLD",)
@@ -169,74 +182,106 @@ class BotCase(unittest.TestCase):
     def row(self, table):
         return dict(self.bot.store.db.execute(f"SELECT * FROM {table} ORDER BY id DESC LIMIT 1").fetchone())
 
-    def set_balance(self, value):
-        self.bot.store.current_round(self.api.now())
-        self.bot.store.db.execute("UPDATE rounds SET balance = ? WHERE ended IS NULL", (value,))
+    def set_money(self, **values):
+        rnd = self.bot.store.current_round(self.api.now())
+        self.bot.store.set_money(rnd["id"], {**rnd, **values})
+
+    def money(self):
+        rnd = self.bot.store.current_round(self.api.now())
+        return round(rnd["pot"], 2), round(rnd["reserve"], 2)
+
+
+TRADABLE = [e for e in SPECS if e != "SILVER"]
 
 
 class Sizing(unittest.TestCase):
-    def outcome(self, i, side, p):
-        sign = strategy.SIGN[side]
-        return [risk.net_gbp((p[k] - p["entry"]) * sign * p["size"], RATE) for k in ("stop", "target")]
+    def outcome(self, side, p):
+        return [risk.net_gbp((p[k] - p["entry"]) * strategy.SIGN[side] * p["size"], RATE) for k in ("stop", "target")]
 
-    def test_every_instrument_nets_20_and_42_percent(self):
-        for epic in SPECS:
+    def test_stop_and_target_are_5_percent_after_costs(self):
+        for epic in TRADABLE:
             for side in strategy.SIGN:
-                for balance in (12.0, 20.0, 28.0):
+                for pot in (10.0, 15.0, 22.0):
                     i = inst(epic)
-                    p = risk.plan(i, side, i.mid * 0.001, balance, RATE)
-                    loss, win = self.outcome(i, side, p)
-                    self.assertAlmostEqual(loss / balance, -0.20, delta=0.003, msg=(epic, side, balance))
-                    self.assertAlmostEqual(win / balance, 0.42, delta=0.003, msg=(epic, side, balance))
-                    self.assertLessEqual(p["margin"], balance * 0.95 + 1e-9)
+                    p = risk.plan(i, side, pot, RATE)
+                    loss, win = self.outcome(side, p)
+                    self.assertAlmostEqual(loss / pot, -0.05, delta=0.001, msg=(epic, side, pot))
+                    self.assertAlmostEqual(win / pot, 0.05, delta=0.001, msg=(epic, side, pot))
+                    self.assertLessEqual(p["margin"], pot * 0.95 + 1e-9)
                     self.assertAlmostEqual(p["size"] / i.step, round(p["size"] / i.step), places=6)
 
-    def test_two_full_wins_finish_a_round(self):
-        for epic in SPECS:
-            balance = 20.0
-            for _ in range(2):
-                p = risk.plan(inst(epic), "LONG", 1e-9 + inst(epic).mid * 0.001, balance, RATE)
-                balance += self.outcome(inst(epic), "LONG", p)[1]
-            self.assertGreaterEqual(balance, 40.0, epic)
+    def test_near_full_pot(self):
+        for epic in TRADABLE:
+            i = inst(epic)
+            p = risk.plan(i, "LONG", 15, RATE)
+            self.assertGreater(p["margin"] + risk.margin_gbp(i, i.step, RATE), 15 * 0.95, epic)  # one more step is too much
 
-    def test_last_win_is_smaller_and_stop_stays_20_percent(self):
-        i = inst("GOLD")
-        p, full = (risk.plan(i, "LONG", 5, b, RATE) for b in (35.0, 28.0))
-        loss, win = self.outcome(i, "LONG", p)
-        self.assertLess(p["size"], full["size"])
-        self.assertAlmostEqual(35 + win, 40.02, delta=0.05)
-        self.assertGreaterEqual(35 + win, 40)
-        self.assertAlmostEqual(loss, -7.0, delta=0.05)
+    def test_a_smaller_pot_never_gets_a_bigger_size(self):
+        for epic in TRADABLE:
+            sizes = [risk.plan(inst(epic), "LONG", pot, RATE)["size"] for pot in (20, 15, 14.25, 10, 5)]
+            self.assertEqual(sizes, sorted(sizes, reverse=True), epic)
 
-    def test_wide_chart_stop_reduces_size_and_keeps_the_risk(self):
-        i = inst("GOLD")
-        p = risk.plan(i, "LONG", 80, 20, RATE)
-        self.assertLess(p["size"], risk.plan(i, "LONG", 5, 20, RATE)["size"])
-        self.assertAlmostEqual(self.outcome(i, "LONG", p)[0], -4, delta=0.05)
+    def test_spread_over_8_percent_of_target_is_skipped(self):
+        with self.assertRaisesRegex(risk.Skip, "spread"):
+            risk.plan(inst("SILVER"), "LONG", 15, RATE)
+        with self.assertRaisesRegex(risk.Skip, "spread"):
+            risk.plan(inst("GOLD", bid=3583.0, offer=3583.98), "LONG", 15, RATE)
 
-    def test_target_under_8_spreads_is_skipped(self):
-        with self.assertRaisesRegex(risk.Skip, "8x the spread"):
-            risk.plan(inst("GOLD", bid=3570.0, offer=3583.98), "LONG", 5, 20, RATE)
-
-    def test_too_poor_for_minimum_size(self):
+    def test_pot_too_small(self):
         with self.assertRaises(risk.Skip):
-            risk.plan(inst("GBPUSD"), "LONG", 0.001, 3.4, RATE)
+            risk.plan(inst("GBPUSD"), "LONG", 3.4, RATE)
+
+
+class Money(unittest.TestCase):
+    def fields(self, m):
+        return tuple(round(m[k], 2) for k in ("pot", "reserve", "mark", "refilled"))
+
+    def test_banks_1_at_each_new_high_2_above_the_last(self):
+        m = risk.book(risk.new_money(), 1.99)
+        self.assertEqual(self.fields(m), (16.99, 5, 15, 0))
+        m = risk.book(m, 0.01)
+        self.assertEqual(self.fields(m), (16, 6, 17, 0))
+        m = risk.book(m, 1.5)  # 17.50 is not 2 above 17
+        self.assertEqual(self.fields(m), (17.5, 6, 17, 0))
+        m = risk.book(risk.book(m, -3), 4.5)
+        self.assertEqual(self.fields(m), (18, 7, 19, 0))
+
+    def test_banking_never_changes_the_total(self):
+        m = risk.new_money()
+        for pnl in (3, -1, 4.5, -2, 6):
+            before = m["pot"] + m["reserve"]
+            m = risk.book(m, pnl)
+            self.assertAlmostEqual(m["pot"] + m["reserve"], before + pnl)
+
+    def test_one_refill_then_bust(self):
+        tradable = lambda pot: pot >= 2
+        result, m = risk.verdict({"pot": 1.5, "reserve": 5, "mark": 15, "refilled": 0}, tradable)
+        self.assertEqual((result, self.fields(m)), (None, (6.5, 0, 15, 1)))
+        self.assertEqual(risk.verdict({**m, "pot": 1.5, "reserve": 3}, tradable)[0], "BUST")
+
+    def test_refill_stops_at_the_starting_pot(self):
+        _, m = risk.verdict({"pot": 1.0, "reserve": 20, "mark": 15, "refilled": 0}, lambda pot: pot >= 2)
+        self.assertEqual(self.fields(m), (15, 6, 15, 1))
+
+    def test_win_counts_pot_and_reserve(self):
+        self.assertEqual(risk.verdict({"pot": 25, "reserve": 15, "mark": 0, "refilled": 0}, lambda _: True)[0], "WIN")
+        self.assertIsNone(risk.verdict({"pot": 25, "reserve": 14.9, "mark": 0, "refilled": 0}, lambda _: True)[0])
 
 
 class Hours(unittest.TestCase):
     def deadline(self, epic_hours, now):
         return inst("GOLD", hours=epic_hours).deadline(now)
 
-    def test_six_hours_when_nothing_else_is_near(self):
-        self.assertEqual(self.deadline(FX_HOURS, T0), T0 + timedelta(hours=6))
+    def test_one_hour_when_nothing_else_is_near(self):
+        self.assertEqual(self.deadline(FX_HOURS, T0), T0 + timedelta(hours=1))
 
     def test_15_minutes_before_the_overnight_fee(self):
         always = {**{d: ["00:00 - 00:00"] for d in ("mon", "tue", "wed", "thu", "fri", "sat", "sun")}, "zone": "UTC"}
-        self.assertEqual(self.deadline(always, T0.replace(hour=20)), datetime(2026, 12, 29, 21, 45, tzinfo=UTC))
+        self.assertEqual(self.deadline(always, T0.replace(hour=21)), datetime(2026, 12, 29, 21, 45, tzinfo=UTC))
 
     def test_early_close_and_holiday_from_the_api(self):
         xmas = {**FX_HOURS, "thu": ["00:00 - 18:45"], "fri": []}
-        eve = datetime(2026, 12, 24, 15, 0, tzinfo=UTC)
+        eve = datetime(2026, 12, 24, 18, 0, tzinfo=UTC)
         self.assertEqual(self.deadline(xmas, eve), datetime(2026, 12, 24, 18, 30, tzinfo=UTC))
         self.assertIsNone(self.deadline(xmas, eve + timedelta(days=1)))
 
@@ -245,35 +290,121 @@ class Hours(unittest.TestCase):
         self.assertEqual(inst("GOLD").session_end(late), datetime(2026, 12, 29, 21, 59, 50, tzinfo=UTC))
 
 
+def walk(n=600, seed=1):
+    """Random 1-minute candles in the array layout."""
+    rng = np.random.default_rng(seed)
+    close = 100 * np.exp(np.cumsum(rng.normal(0, 0.0005, n)))
+    o = np.append(100, close[:-1])
+    h, l = np.maximum(o, close) + 0.02, np.minimum(o, close) - 0.02
+    t = T0.replace(second=0).timestamp() + 60 * np.arange(n)
+    return np.column_stack([t, o - .005, h - .005, l - .005, close - .005, o + .005, h + .005, l + .005, close + .005])
+
+
 class Strategy(unittest.TestCase):
     def test_unfinished_candle_is_dropped(self):
         prices = FakeAPI().get_candles("GOLD")["prices"]
-        candles = strategy.closed_candles(prices, T0)
-        self.assertEqual(len(candles), len(prices) - 1)
-        self.assertLessEqual(candles[-1]["t"] + config.BAR, T0)
+        c = strategy.closed(prices, T0)
+        self.assertEqual(len(c), len(prices) - 1)
+        self.assertLessEqual(c[-1][0] + 60, T0.timestamp())
 
-    def test_breakouts_and_momentum_both_ways(self):
-        def series(closes):
-            return [{"t": T0 + config.BAR * n, "o": c, "h": c + 1, "l": c - 1, "c": c} for n, c in enumerate(closes)]
-        flat = [100 + (n % 2) * 0.5 for n in range(40)]
-        found = {(s["kind"], s["side"]) for closes in (flat + [104], flat + [96], [100 + 1.5 * n for n in range(41)],
-                                                       [200 - 1.5 * n for n in range(41)]) for s in strategy.detect(series(closes))}
-        self.assertEqual(found, {(k, s) for k in ("breakout", "momentum") for s in ("LONG", "SHORT")})
-        self.assertEqual(strategy.detect(series(flat)), [])
+    def test_signals_never_look_ahead_and_live_matches_backtest(self):
+        c, target = walk(), 0.0027
+        whole = strategy.features(c)
+        fired = 0
+        for kind, rule in (("breakout", dict(bars=30, push=0.0, reach=0.5)), ("momentum", dict(bars=10, push=1.0, reach=0.5))):
+            side, score = strategy.signals(whole, kind, rule, target)
+            fired += np.count_nonzero(side)
+            for i in range(250, 600, 7):
+                live_side, live_score = strategy.signals(strategy.features(c[i - 198:i + 1]), kind, rule, target)
+                self.assertEqual(live_side[-1], side[i], (kind, i))
+                if side[i]:
+                    self.assertAlmostEqual(live_score[-1], score[i], places=6)
+        self.assertGreater(fired, 20)
 
-    def test_exit_odds(self):
-        t, s, time_limit = strategy.exit_odds(0.02, 0.01, 1.0)  # ample time: the classic 1/3 against 2/3
-        self.assertAlmostEqual(t, 1 / 3, places=3)
-        self.assertAlmostEqual(s, 2 / 3, places=3)
-        self.assertGreater(strategy.exit_odds(0.02, 0.01, 1e-6)[2], 0.99)
-        near = strategy.exit_odds(0.02, 0.01, 1e-4)
-        self.assertAlmostEqual(sum(near), 1, places=6)
+    def test_five_minute_candles_are_closed_ones(self):
+        c = walk(23)
+        five = strategy.five_minute(c)
+        self.assertTrue((five[:, 0] % 300 == 0).all())
+        self.assertLessEqual(five[-1, 0] + 300, c[-1, 0] + 60)
+        first = c[(c[:, 0] >= five[0, 0]) & (c[:, 0] < five[0, 0] + 300)]
+        self.assertEqual((five[0, 2], five[0, 3], five[0, 4]), (first[:, 2].max(), first[:, 3].min(), first[-1, 4]))
 
-    def test_busier_hours_score_higher(self):
-        hourly = [{"t": T0.replace(hour=h, minute=0, second=0), "o": 100, "c": 101 if h >= 13 else 100.1} for h in range(24)]
-        quiet, busy = (strategy.expected_variance(hourly, [], T0.replace(hour=h), T0.replace(hour=h + 6)) for h in (2, 14))
-        self.assertGreater(busy, quiet)
-        self.assertGreater(strategy.score(0.5, 0.02, busy)[0], strategy.score(0.5, 0.02, quiet)[0])
+    def replay(self, side, *candles):
+        rows = strategy.closed([candle(T0.replace(second=0) + config.BAR * n, *x) for n, x in enumerate(candles)], T0 + timedelta(hours=3))
+        stop, target = (99, 101) if side == "LONG" else (101, 99)
+        return strategy.replay_exit(rows, side, 100, stop, target, 0, T0.timestamp() + 3600)
+
+    def test_replay_exit(self):
+        self.assertEqual(self.replay("LONG", (100, 100.5, 99.5, 100), (100, 101.2, 99.8, 101))[:2], ("TARGET", 101))
+        self.assertEqual(self.replay("SHORT", (100, 100.5, 99.5, 100), (100, 100.2, 98.8, 99))[:2], ("TARGET", 99))
+        self.assertEqual(self.replay("LONG", (100, 101.5, 98.5, 100))[:2], ("STOP", 99))     # both touched: the stop
+        self.assertEqual(self.replay("LONG", (100, 100, 100, 100), (98, 98.5, 97, 98))[:2], ("STOP", 98))  # jumped past it
+        self.assertEqual(self.replay("LONG", (100, 100.5, 99.5, 100.3))[:2], ("TIME", 100.3))
+        self.assertIsNone(self.replay("LONG"))
+
+    def test_backtest_exits_match_the_shared_exit_rule(self):
+        c = walk(900, seed=4)
+        names, exposure, checked = {1: "TARGET", 2: "STOP", 0: "TIME"}, 19.0, set()
+        stop_f, target_f = risk.distances(exposure)
+        cut = backtest.cutoffs(c[:, 0])
+        for sign, side, column in ((1, "LONG", strategy.AO), (-1, "SHORT", strategy.BO)):
+            pnl, when_, result = backtest.outcomes(c, exposure)[sign]
+            for i in range(0, 700, 9):
+                entry, start = c[i, column], c[i, 0]
+                want = strategy.replay_exit(c, side, entry, entry * (1 - sign * stop_f), entry * (1 + sign * target_f),
+                                            start, min(start + 3600, cut[i]))
+                gross = (want[1] / entry - 1) * sign * exposure
+                self.assertEqual((names[result[i]], when_[i]), (want[0], want[2]))
+                self.assertAlmostEqual(pnl[i], gross - abs(gross) * config.CONVERSION_FEE, places=9)
+                checked.add(want[0])
+        self.assertEqual(checked, {"TARGET", "STOP", "TIME"})
+
+
+class NewsFilter(BotCase):
+    FEED = [{"title": "CPI", "country": "USD", "date": "2026-12-29T05:30:00-05:00", "impact": "High"},
+            {"title": "Rate", "country": "GBP", "date": "2026-12-29T10:02:00+00:00", "impact": "High"},
+            {"title": "Minor", "country": "USD", "date": "2026-12-29T10:01:00+00:00", "impact": "Low"}]
+
+    def calendar(self):
+        n = news.News(self.messages.append)
+        n.events, n.read_at, n.tried_at = news.parse(self.FEED), T0, T0
+        return n
+
+    def test_blocks_around_news_and_exits_before_it(self):
+        n = self.calendar()
+        self.assertEqual(n.check("GBPUSD", T0)[0], "GBP Rate")
+        self.assertEqual(n.check("GOLD", T0), (None, datetime(2026, 12, 29, 10, 25, tzinfo=UTC)))
+        self.assertEqual(n.check("GOLD", datetime(2026, 12, 29, 10, 44, tzinfo=UTC))[0], "USD CPI")
+        self.assertEqual(n.check("GOLD", datetime(2026, 12, 29, 10, 45, tzinfo=UTC)), (None, None))
+        self.bot = self.start(news=n)
+        trade = self.open_trade()
+        self.assertEqual(trade["deadline"], "2026-12-29T10:25:00+00:00")
+
+    def test_no_entry_during_news(self):
+        self.bot, self.api.breakout = self.start(news=self.calendar()), ("GBPUSD",)
+        self.bot.tick()
+        self.assertEqual(self.api.orders, [])
+        self.assertEqual(self.row("setups")["status"], "skipped: news: GBP Rate")
+
+    def test_restart_reuses_the_saved_calendar(self):
+        path = os.path.join(self.dir.name, "news.json")
+        with mock.patch.object(news.requests, "get") as get:
+            get.return_value.json.return_value = self.FEED
+            news.News(self.messages.append, path).refresh(T0)
+            again = news.News(self.messages.append, path)
+            again.refresh(T0 + timedelta(minutes=10))
+            self.assertEqual(get.call_count, 1)
+        self.assertEqual(again.check("GBPUSD", T0)[0], "GBP Rate")
+        self.assertTrue(again.available(T0 + timedelta(hours=23)))
+        self.assertFalse(again.available(T0 + timedelta(hours=25)))
+
+    def test_unavailable_calendar_is_reported_once(self):
+        n = news.News(self.messages.append)
+        with mock.patch.object(news.requests, "get", side_effect=requests.ConnectionError):
+            for minutes in (0, 6, 12):
+                n.refresh(T0 + timedelta(minutes=minutes))
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn("unavailable", self.messages[0])
 
 
 class Orders(BotCase):
@@ -320,7 +451,7 @@ class Orders(BotCase):
 
     def test_expired_setup_is_not_ordered(self):
         def slow(payload):
-            self.api.clock += timedelta(minutes=5)
+            self.api.clock += timedelta(minutes=1)
             return pick_first(payload)
         self.bot, self.api.breakout = self.start(slow), ("GOLD",)
         self.bot.tick()
@@ -329,7 +460,7 @@ class Orders(BotCase):
 
     def test_wider_spread_after_the_ai_stops_the_order(self):
         def widen(payload):
-            self.api.prices["GOLD"] = {"bid": 3576.73, "offer": 3590.73}
+            self.api.prices["GOLD"] = {"bid": 3583.0, "offer": 3584.46}
             return pick_first(payload)
         self.bot, self.api.breakout = self.start(widen), ("GOLD",)
         self.bot.tick()
@@ -342,21 +473,40 @@ class Orders(BotCase):
         self.assertEqual(self.api.orders, [])
         self.assertEqual(self.row("setups")["status"], "dry run: would order")
 
-    def test_three_trades_a_day_and_setups_still_logged(self):
-        for _ in range(3):
+    def test_twenty_trades_a_day_and_setups_still_logged(self):
+        for _ in range(20):
             self.open_trade()
-            self.api.broker_close(3583.0)
+            self.api.broker_close(3586.0)
             self.api.clock += config.BAR
             self.bot.tick()
             self.api.clock += config.BAR
         self.api.breakout = ("GOLD",)
         self.bot.tick()
-        self.assertEqual(len(self.api.orders), 3)
+        self.assertEqual(len(self.api.orders), 20)
         self.assertEqual(self.row("setups")["status"], "not sent: daily limit")
+
+    def test_five_minute_wait_after_a_loss_on_the_same_instrument(self):
+        trade = self.open_trade()
+        self.api.broker_close(trade["stop"], "SL")
+        self.api.clock += config.BAR
+        self.api.breakout = ("GOLD",)
+        self.bot.tick()
+        self.assertEqual(self.row("setups")["status"], "skipped: cooldown after a loss")
+        self.api.breakout = ("US100",)
+        self.api.clock += config.BAR
+        self.bot.tick()
+        self.assertEqual([o[0] for o in self.api.orders], ["GOLD", "US100"])
+        self.api.broker_close(27750.0)
+        self.api.breakout = ()
+        self.api.clock += timedelta(minutes=4)
+        self.bot.tick()
+        self.api.clock += config.BAR
+        self.open_trade()
+        self.assertEqual(len(self.api.orders), 3)
 
     def test_one_position_at_a_time(self):
         self.open_trade()
-        self.api.breakout = ("SILVER",)
+        self.api.breakout = ("US100",)
         self.api.clock += config.BAR
         self.bot.tick()
         self.assertEqual(len(self.api.orders), 1)
@@ -377,7 +527,8 @@ class Orders(BotCase):
         self.assertEqual(len(calls[0]["setups"]), 3)
         rows = [r["status"] for r in self.bot.store.db.execute("SELECT status FROM setups")]
         self.assertEqual(rows.count("AI rejected"), 3)
-        self.assertGreaterEqual(len(rows), 6)
+        self.assertIn("not sent: not in the top 3", rows)
+        self.assertTrue(any("spread" in r for r in rows))  # silver
 
 
 class Exits(BotCase):
@@ -389,21 +540,22 @@ class Exits(BotCase):
                 if source:
                     self.api.broker_close(trade["target"] if source == "TP" else trade["stop"], source)
                 else:
-                    self.api.clock += timedelta(hours=6)
+                    self.api.clock += timedelta(hours=1)
                 self.bot.tick()
                 done = self.row("trades")
                 self.assertEqual(done["exit_reason"], want)
                 self.assertIsNotNone(done["broker_pnl"])
-                balance = self.row("rounds")["balance"]
-                self.assertAlmostEqual(balance, 20 + done["pnl"], places=6)
+                pot, reserve = self.money()
+                self.assertAlmostEqual(pot, 15 + done["pnl"], delta=0.006)
+                self.assertEqual(reserve, 5)
                 if source:
-                    self.assertAlmostEqual(balance, 28.4 if source == "TP" else 16, delta=0.05)
+                    self.assertAlmostEqual(pot, 15.75 if source == "TP" else 14.25, delta=0.03)
 
     def test_pnl_is_booked_once(self):
         trade = self.open_trade()
         for _ in range(2):
             self.bot.store.close_trade(trade, pnl=-4.0, exit_reason="STOP")
-        self.assertEqual(self.row("rounds")["balance"], 16.0)
+        self.assertEqual(self.money(), (11.0, 5.0))
 
     def test_kill_closes_and_stops(self):
         self.open_trade()
@@ -420,41 +572,79 @@ class Exits(BotCase):
         self.assertEqual(self.row("setups")["status"], "not sent: paused")
 
 
-class Rounds(BotCase):
-    def test_win_starts_a_new_round(self):
-        self.set_balance(40.01)
-        self.bot.check_round(self.api.now())
-        self.assertEqual(self.bot.store.results(), {"WIN": 1})
-        self.assertEqual(self.bot.store.current_round(self.api.now())["balance"], 20.0)
+class Rejected(BotCase):
+    def test_outcome_of_rejected_setups_is_recorded(self):
+        no = {"action": "NO_TRADE", "setup_id": None, "confidence": 0.5, "reason": "no", "valid": True}
+        self.bot, self.api.breakout = self.start(lambda p: no), ("GOLD",)
+        self.bot.tick()
+        self.assertEqual(self.row("setups")["status"], "AI rejected")
+        s = self.row("setups")
+        self.api.breakout = ()
+        self.api.clock += timedelta(minutes=30)
+        self.bot.tick()
+        self.assertIsNone(self.row("setups")["would_exit"])
+        first = T0.replace(second=0) + config.BAR
+        self.api.later["GOLD"] = [candle(first, 3584, 3585, 3583, 3584), candle(first + config.BAR, 3584, 3600, 3583, 3599)]
+        self.api.clock += timedelta(minutes=31)
+        self.bot.tick()
+        s = self.row("setups")
+        self.assertEqual(s["would_exit"], "TARGET")
+        self.assertAlmostEqual(s["would_pnl"], 0.75, delta=0.03)
+        self.assertEqual(self.bot.store.rejected_results()["wins"], 1)
+        self.assertEqual(self.money(), (15.0, 5.0))
 
-    def test_two_target_hits_win_the_round(self):
-        for _ in range(2):
+
+class Rounds(BotCase):
+    def check(self):
+        self.bot.check_round(self.api.now())
+
+    def test_win_starts_a_new_round(self):
+        self.set_money(pot=26.0, reserve=14.0)
+        self.check()
+        self.assertEqual(self.bot.store.results(), {"WIN": 1})
+        self.assertEqual(self.money(), (15.0, 5.0))
+
+    def test_wins_bank_into_the_reserve(self):
+        for _ in range(3):
             trade = self.open_trade()
             self.api.broker_close(trade["target"], "TP")
             self.api.clock += config.BAR
             self.bot.tick()
             self.api.clock += config.BAR
-        self.assertEqual(self.bot.store.results(), {"WIN": 1})
+        pot, reserve = self.money()  # 15.75, 16.54, 17.36 and then 1 is banked
+        self.assertEqual(reserve, 6.0)
+        self.assertAlmostEqual(pot, 16.36, delta=0.1)
 
-    def test_bust_only_when_nothing_is_affordable(self):
-        self.set_balance(1.30)  # US Tech 100 still fits
-        self.bot.check_round(self.api.now())
+    def test_refill_once_then_bust(self):
+        self.set_money(pot=1.10)
+        self.check()
         self.assertEqual(self.bot.store.results(), {})
-        self.set_balance(1.00)
-        self.bot.check_round(self.api.now())
+        self.assertEqual(self.money(), (6.1, 0.0))
+        self.set_money(pot=1.30)  # US Tech 100 still fits
+        self.check()
+        self.assertEqual(self.bot.store.results(), {})
+        self.set_money(pot=1.10, reserve=2.0)
+        self.check()
         self.assertEqual(self.bot.store.results(), {"BUST": 1})
 
     def test_rounds_before_28_december_are_practice(self):
         self.api.clock = datetime(2026, 12, 24, 10, tzinfo=UTC)
-        self.set_balance(41)
-        self.bot.check_round(self.api.now())
+        self.set_money(pot=41)
+        self.check()
         self.assertEqual(self.bot.store.results(), {})
         self.assertEqual(self.bot.store.current_round(self.api.now())["counted"], 0)
         self.api.clock = datetime(2026, 12, 28, 0, 1, tzinfo=UTC)
-        self.bot.check_round(self.api.now())
+        self.check()
         fresh = self.bot.store.current_round(self.api.now())
-        self.assertEqual((fresh["counted"], fresh["balance"]), (1, 20.0))
+        self.assertEqual((fresh["counted"], fresh["pot"], fresh["reserve"]), (1, 15.0, 5.0))
         self.assertEqual(self.bot.store.results(), {})
+
+    def test_simulated_rounds_follow_the_same_rules(self):
+        winner = np.array([[86400.0 * d, 0, 0.05, 86400.0 * d + 60, 1] for d in range(5)])
+        loser = winner * [1, 1, -1, 1, 1]
+        with mock.patch.object(backtest, "ROUNDS", 5):
+            self.assertEqual(backtest.play_rounds(winner, 1.2)["win"], 1)
+            self.assertEqual(backtest.play_rounds(loser, 1.2)["bust"], 1)
 
 
 class Restart(BotCase):
@@ -472,7 +662,7 @@ class Restart(BotCase):
         self.bot = self.start()
         self.bot.reconcile()
         self.assertEqual(self.row("trades")["exit_reason"], "STOP")
-        self.assertAlmostEqual(self.row("rounds")["balance"], 16, delta=0.05)
+        self.assertAlmostEqual(self.money()[0], 14.25, delta=0.03)
 
     def test_overdue_position_is_closed(self):
         self.open_trade()

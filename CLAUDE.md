@@ -1,15 +1,18 @@
-# Capital.com intraday bot
+# Capital.com scalping bot
 
 Demo only until the owner asks for live mode. Start: `python bot.py`. Tests: `python -m unittest test_bot`.
 
 ## Files
 - capital_api.py: REST client, fixed demo URL, live URL block
 - market.py: instrument data from the API, trading hours, overnight fee time
-- strategy.py: setups, scoring, exit odds. risk.py: sizing and GBP P&L. Both pure functions
-- ai.py: the `claude -p` call and strict validation
+- strategy.py: entry signals and the exit rule, shared by the bot and the backtest
+- risk.py: sizing, pot and reserve rules, GBP P&L. Pure functions, shared too
+- news.py: major news filter. ai.py: the `claude -p` call and strict validation
 - store.py: SQLite state. bot.py: the engine, reconciliation, main loop
 - discord_bot.py: webhook messages and server-locked commands
-- research/: old backtest harness and retired EMA/RSI strategy, not used by the bot
+- history.py: downloads 1-minute candles. backtest.py: tunes on the oldest 70%, tests on the newest 30%
+
+The newest 30% has been looked at. Retuning and testing on it again would no longer be an honest test.
 
 ## Rules
 - Never add a live URL or an order retry. An unclear order is resolved from positions and activity.
@@ -17,6 +20,8 @@ Demo only until the owner asks for live mode. Start: `python bot.py`. Tests: `py
 - Every position needs a stop and a target at Capital, or it is closed at once.
 - The AI picks from offered setups only. It never sees credentials.
 - All secrets stay in .env. Never print them, and never log the webhook URL.
+- Never widen or move a stop, average down, or raise size to recover a loss.
+- The only Capital key is CAPITAL_API_KEY. Check whether variables are set; never display .env.
 - The old EMA/RSI strategy failed backtesting. Do not bring it back.
 
 ## Capital.com API facts (checked on demo, 2026-12-23)
@@ -27,6 +32,7 @@ Demo only until the owner asks for live mode. Start: `python bot.py`. Tests: `py
 - `updateTime` is local account time. Use the UTC fields.
 - The last candle is unfinished.
 - Silver's real margin is 10% although account preferences say commodities get 20:1. Use the instrument's marginFactor.
+- 1-minute candles go back about two years, at most 16 hours per request.
 - Orders accept no client reference.
 
 ## Git

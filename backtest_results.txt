@@ -1,0 +1,31 @@
+python backtest.py, 23 Dec 2026
+Tune 18 Dec 2024 to 16 May 2026 (439 days), test 16 May 2026 to 22 Dec 2026 (189 days)
+
+Share of minutes where the spread rule allows a trade, and entry-spread median as share of the target:
+  GOLD      99%  median 3.4%
+  SILVER     3%  median 15.0%
+  US100    100%  median 2.6%
+  US500    100%  median 2.6%
+  EURUSD    96%  median 2.9%
+  GBPUSD    95%  median 5.4%
+
+Tuning: 54 rule settings, 0 of them profitable after costs
+  best breakout: {'bars': 15, 'push': 1.5, 'reach': 1.5}  1191 trades, -0.224% of the pot a trade, t -1.6
+  best momentum: {'bars': 20, 'push': 2.0, 'reach': 1.5}  1108 trades, -0.120% of the pot a trade, t -0.8
+  chosen: {"momentum": {"bars": 20, "push": 2.0, "reach": 1.5}}
+
+TEST, newest 30%, once. P&L is after spread and conversion; GBP assumes a constant £15 pot
+         trades  /day    win  needed  a trade total GBP   hold   target/stop/time    random    win   beats
+GOLD        259   1.4  45.9%   49.6%  -0.340%    -13.19    20m    42% / 47% / 11%   -0.232%  47.7%     30%
+SILVER        1  no trades to judge
+US100       273   1.4  47.6%   49.7%  -0.198%     -8.12    16m    46% / 49% /  5%   -0.132%  48.4%     42%
+US500        71   0.4  53.5%   49.4%  +0.360%     +3.83    22m    45% / 38% / 17%   -0.093%  48.0%     92%
+EURUSD        6   0.0  50.0%   30.8%  +1.386%     +1.25    38m    50% / 17% / 33%   -0.170%  44.2%     98%
+GBPUSD        6   0.0  66.7%   38.2%  +2.002%     +1.80    38m    50% / 17% / 33%   -0.327%  39.6%    100%
+TOGETHER    504   2.7  47.4%   49.8%  -0.227%    -17.20    19m    44% / 48% /  9%   -0.178%            37%
+'beats' is the share of random runs with a worse result. Around 50% means no skill; 95% or more would be evidence.
+
+Rounds simulated from the test days (4000 each)
+  strategy  reaches £40:   7.0%   bust:  93.0%   median trades 1110   median trades when it wins 217
+  random    reaches £40:   5.0%   bust:  95.0%   median trades 1589   median trades when it wins 337
+

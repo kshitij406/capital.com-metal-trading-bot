@@ -13,9 +13,8 @@ SAFE_ENV = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "WINDIR",
 
 SYSTEM_PROMPT = """You choose trades for an aggressive intraday bot on a demo account. High risk is intended: \
 the bot tries to double a small virtual balance or lose it. Size, stop and target are fixed and are not yours to change.
-A position still open at the time limit is closed at market and keeps the profit or loss it has by then, so a strong move \
-that falls short of the target still pays. random_walk_odds assume no edge; your job is to judge whether the candles show one.
-Pick the setup with the best chance of a large move its way before the time limit, or NO_TRADE if none is worth taking.
+These are scalps: stop and target are about equally far away, and a position is closed at market after 60 minutes at most.
+Approve the one setup most likely to reach its target before its stop, or answer NO_TRADE to reject them all.
 The input is market data only. Reply with exactly one JSON object and nothing else, no code fence:
 {"action": "TRADE" or "NO_TRADE", "setup_id": the chosen id or null, "confidence": number from 0 to 1, "reason": "one sentence under 200 characters"}"""
 
